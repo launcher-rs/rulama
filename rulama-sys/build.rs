@@ -481,20 +481,31 @@ fn emit_cuda_links(os: &str, backends: &Backends) {
     debug_log!("CUDA 链接库目录: {}", lib_dir.display());
 }
 
-/// 定位 Vulkan SDK 的库目录（Windows 为 `Lib`）。
+/// 定位 Vulkan SDK 根目录：优先 `VULKAN_SDK` 环境变量（非空），否则 Windows 下
+/// 取 `C:/VulkanSDK` 里版本最大的子目录（LunarG 安装器默认布局 `1.4.xxx.y`，
+/// 老版本可能带 `v` 前缀，直接取字典序最大目录即可）。
+fn vulkan_sdk_root(os: &str) -> Option<PathBuf> {
+    if let Ok(v) = env::var("VULKAN_SDK") {
+        let v = v.trim();
+        if !v.is_empty() && Path::new(v).is_dir() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if os != "windows" {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir("C:/VulkanSDK")
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+/// 定位 Vulkan SDK 的库目录（Windows 为 `Lib`，其余为 `lib`）。
 fn vulkan_sdk_lib_dir(os: &str) -> Option<PathBuf> {
-    let from_env = env::var("VULKAN_SDK").ok().map(PathBuf::from);
-    let common = || -> Option<PathBuf> {
-        let candidates: Vec<PathBuf> = match os {
-            "windows" => glob("C:/VulkanSDK/v*")
-                .ok()?
-                .filter_map(std::result::Result::ok)
-                .collect(),
-            _ => vec![],
-        };
-        candidates.into_iter().max()
-    };
-    let root = from_env.or_else(common)?;
+    let root = vulkan_sdk_root(os)?;
     let lib = if os == "windows" {
         root.join("Lib")
     } else {
@@ -864,6 +875,19 @@ fn main() {
         cmake_dir.join("lib").to_string_lossy().into_owned(),
     );
 
+    // Windows 下若探测到 Vulkan SDK，把 VULKAN_SDK 与 SDK 的 Bin 目录注入 CMake
+    // 子进程（FindVulkan 与 glslc 查找都依赖它们），避免必须手动配置环境变量。
+    let sdk_bin = if os == "windows" && backends.vulkan {
+        vulkan_sdk_root(&os).and_then(|root| {
+            debug_log!("注入 VULKAN_SDK={}", root.display());
+            config.env("VULKAN_SDK", &root);
+            let bin = root.join("Bin");
+            bin.is_dir().then_some(bin)
+        })
+    } else {
+        None
+    };
+
     // 用 cc crate 探测 MSVC 编译器，把正确解析出的 INCLUDE/LIB/PATH 环境注入
     // CMake 子进程，避免未运行 vcvarsall 的 shell 下找不到标准头。
     if os == "windows" {
@@ -875,6 +899,15 @@ fn main() {
                 || k.eq_ignore_ascii_case("LIB")
                 || k.eq_ignore_ascii_case("PATH")
         }) {
+            let mut value = value.to_os_string();
+            if key.to_string_lossy().eq_ignore_ascii_case("PATH") {
+                if let Some(bin) = &sdk_bin {
+                    let mut combined = bin.as_os_str().to_os_string();
+                    combined.push(";");
+                    combined.push(&value);
+                    value = combined;
+                }
+            }
             debug_log!(
                 "注入 MSVC 环境变量 {}={}",
                 key.to_string_lossy(),

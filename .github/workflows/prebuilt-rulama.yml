@@ -80,7 +80,7 @@ jobs:
               {"label": "linux-arm64-cpu",  "platform": "linux",   "runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "os": "linux",   "backend": "cpu",    "features": ""},
               {"label": "windows-x64-cpu",  "platform": "windows", "runner": "windows-2022",     "target": "x86_64-pc-windows-msvc",    "os": "windows", "backend": "cpu",    "features": ""},
               {"label": "windows-x64-vulkan", "platform": "windows", "runner": "windows-2022",   "target": "x86_64-pc-windows-msvc",    "os": "windows", "backend": "vulkan", "features": "vulkan"},
-              {"label": "macos-arm64-metal", "platform": "macos",  "runner": "macos-14",         "target": "aarch64-apple-darwin",      "os": "macos",   "backend": "metal",  "features": "metal"},
+              {"label": "macos-arm64-metal", "platform": "macos",  "runner": "macos-15",         "target": "aarch64-apple-darwin",      "os": "macos",   "backend": "metal",  "features": "metal"},
           ]
           platform = (os.environ.get("PLATFORM") or "all").strip()
           selected = [i for i in items if platform in ("", "all", i["platform"])]
@@ -113,6 +113,28 @@ jobs:
           if [[ "${{ matrix.features }}" == *vulkan* ]]; then
             sudo apt-get install -y libvulkan-dev glslang-tools spirv-headers glslc
           fi
+
+      - name: Install Vulkan SDK (Windows)
+        if: runner.os == 'Windows' && contains(matrix.features, 'vulkan')
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+          $root = Get-ChildItem 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $root) { throw 'Vulkan SDK 安装后未找到 C:\VulkanSDK\*' }
+          "VULKAN_SDK=$($root.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$($root.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "VULKAN_SDK=$($root.FullName)"
+
+      - name: Verify macOS runner architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::macOS 构建需要 arm64 runner，当前为 $(uname -m)"
+            exit 1
+          fi
+          echo "macOS runner arch: $(uname -m)"
 
       - name: Detect MSVC version (Windows)
         if: runner.os == 'Windows'
@@ -183,7 +205,7 @@ jobs:
           mkdir -p "$staging/include" "$staging/ggml/include"
           cp -v rulama-sys/llama.cpp/include/*.h "$staging/include/"
           cp -v rulama-sys/llama.cpp/ggml/include/*.h "$staging/ggml/include/"
-          if ! ls "$staging/lib" | grep -q '^llama'; then
+          if ! ls "$staging/lib" | grep -Eq '^(lib)?llama\.'; then
             echo "::error::归档中未找到 llama 静态库"
             exit 1
           fi
