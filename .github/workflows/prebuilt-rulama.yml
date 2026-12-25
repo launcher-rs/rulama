@@ -180,18 +180,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache=$(find "target/${{ matrix.target }}/release/build" -name CMakeCache.txt | head -n 1)
-          if [ -z "$cache" ]; then
-            echo "::error::未找到 CMakeCache.txt，无法确认后端"
+          lib=$(find "target/${{ matrix.target }}/release/build" -type f \
+            \( -name "libggml-${{ matrix.backend }}*.a" -o -name "ggml-${{ matrix.backend }}*.lib" \) \
+            | head -n 1)
+          if [ -z "$lib" ]; then
+            echo "::error::后端 ${{ matrix.backend }} 未启用：未找到 ggml-${{ matrix.backend }} 静态库"
+            find "target/${{ matrix.target }}/release/build" -type f \( -name '*.a' -o -name '*.lib' \) | head -n 30 || true
             exit 1
           fi
-          key="GGML_$(echo '${{ matrix.backend }}' | tr '[:lower:]' '[:upper:]')"
-          if ! grep -q "^${key}:BOOL=ON" "$cache"; then
-            echo "::error::后端 ${{ matrix.backend }} 未启用（${key} 缺失或为 OFF）："
-            grep -i "$key" "$cache" || true
-            exit 1
-          fi
-          echo "已确认 ${key}:BOOL=ON（$cache）"
+          echo "已确认后端 ${{ matrix.backend }} 已构建：$lib"
 
       - name: Package prebuilt archive
         shell: bash
