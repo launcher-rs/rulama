@@ -1,0 +1,3 @@
+[submodule "rulama-sys/llama.cpp"]
+	path = rulama-sys/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git

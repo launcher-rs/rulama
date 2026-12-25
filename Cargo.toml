@@ -1,0 +1,49 @@
+# =====================================================================
+# rulama — 用 Rust 封装 llama.cpp（基于 ggml 的大语言模型推理引擎）。
+#
+# 仓库结构：
+#   rulama-sys/  —— 底层 FFI：CMake 构建 llama/ggml 静态库 + bindgen 生成 C ABI 绑定
+#   rulama/      —— 高层安全封装（Model / Context / Sampler / 生成循环）
+#
+# 上游源码以 git submodule 引入在 rulama-sys/llama.cpp（内容不入库）。
+# =====================================================================
+
+[workspace]
+resolver = "3"
+members = ["rulama-sys", "rulama"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/launcher-rs/rulama"
+
+[workspace.dependencies]
+# 构建脚本依赖
+bindgen = "0.72" # C ABI -> Rust 绑定生成
+cmake = "0.1"    # 调用 CMake 构建上游 C++ 库
+cc = { version = "1", features = ["parallel"] } # 编译 C/C++ shim
+glob = "0.3"     # 静态库发现
+
+# 运行期依赖（高层 crate 使用）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# 内部 crate（版本随 workspace.package 统一升版）
+rulama-sys = { version = "0.1.0", path = "rulama-sys" }
+
+# =====================================================================
+# 工作区统一 lint 配置（所有成员 crate 继承）。
+# 与 audio-cpp-rs 保持一致：修正性建议按 warning 处理，CI 再加 -D warnings。
+# =====================================================================
+[workspace.lints.clippy]
+all = "warn"
+manual_let_else = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+mod_module_files = "warn"
+redundant_closure_for_method_calls = "warn"
+default_trait_access = "warn"

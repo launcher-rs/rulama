@@ -1,0 +1,167 @@
+name: Build prebuilt rulama artifacts
+
+on:
+  # 仅在正式发布 tag 推送时构建预编译资产；main 开发期推送不触发。
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      upload_to_release:
+        description: Upload artifacts to the selected tag release
+        type: boolean
+        default: false
+      tag:
+        description: Existing tag to upload assets to (workflow_dispatch only)
+        required: false
+        default: ""
+      platform:
+        description: OS to build (tag pushes always build all)
+        type: choice
+        default: all
+        options:
+          - all
+          - linux
+          - windows
+          - macos
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  prepare-release:
+    name: Prepare release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag and create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          crate="$(grep -m1 -E '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          if [ "${TAG_NAME#v}" != "$crate" ]; then
+            echo "::error::标签 $TAG_NAME 与 Cargo.toml 版本 $crate 不一致：先改版本号再打 tag"
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME 已存在，跳过创建"
+            exit 0
+          fi
+          notes="Release $TAG_NAME：附带预编译 llama.cpp 静态库（文件名含 submodule commit；包内 metadata.json 记录 target/backend/crate_version/llama_commit）。"
+          gh release create "$TAG_NAME" --title "$TAG_NAME" --notes "$notes"
+
+  build:
+    name: ${{ matrix.label }}
+    needs: prepare-release
+    if: ${{ (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') && (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == matrix.platform) }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "linux-x64-cpu",    platform: linux,   runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  os: linux,   backend: cpu,    features: "" }
+          - { label: "linux-x64-vulkan", platform: linux,   runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  os: linux,   backend: vulkan, features: "vulkan" }
+          - { label: "linux-arm64-cpu",  platform: linux,   runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, os: linux,   backend: cpu,    features: "" }
+          - { label: "windows-x64-cpu",  platform: windows, runner: windows-2022,     target: x86_64-pc-windows-msvc,    os: windows, backend: cpu,    features: "" }
+          - { label: "windows-x64-vulkan", platform: windows, runner: windows-2022,   target: x86_64-pc-windows-msvc,    os: windows, backend: vulkan, features: "vulkan" }
+          - { label: "macos-arm64-metal", platform: macos,  runner: macos-14,         target: aarch64-apple-darwin,      os: macos,   backend: metal,  features: "metal" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake ninja-build libclang-dev
+          if [[ "${{ matrix.features }}" == *vulkan* ]]; then
+            sudo apt-get install -y libvulkan-dev glslang-tools spirv-headers glslc
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build rulama-sys
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build -p rulama-sys --release --target ${{ matrix.target }} --features "${{ matrix.features }}"
+          else
+            cargo build -p rulama-sys --release --target ${{ matrix.target }}
+          fi
+
+      - name: Package prebuilt archive
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          OS_NAME: ${{ matrix.os }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          llama_commit="$(git -C rulama-sys/llama.cpp rev-parse HEAD)"
+          commit12="${llama_commit:0:12}"
+          crate_version="$(grep -m1 -E '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+
+          out_root="target/${TARGET_TRIPLE}/release/build"
+          staging="staging"
+          mkdir -p "$staging/lib"
+          # 归档位于 rulama-sys 的 OUT_DIR/lib（可能含子目录）
+          find "$out_root" -path '*/out/lib/*' \( -name '*.a' -o -name '*.lib' \) -exec cp -v {} "$staging/lib/" \;
+          ls -la "$staging/lib"
+
+          cat > "$staging/metadata.json" <<EOF
+          {
+            "llama_commit": "${llama_commit}",
+            "crate_version": "${crate_version}",
+            "target": "${TARGET_TRIPLE}",
+            "backend": "${BACKEND}"
+          }
+          EOF
+
+          if [ "$OS_NAME" = "windows" ]; then
+            crt="-md"
+          else
+            crt=""
+          fi
+          asset="rulama-prebuilt-${OS_NAME}-${TARGET_TRIPLE}-${BACKEND}${crt}-static-${commit12}.tar.gz"
+          tar -czf "$asset" -C "$staging" .
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+
+      - name: Upload to release (tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" "${{ env.ASSET }}" --clobber
+
+      - name: Upload to release (workflow_dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_to_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            echo "::error::upload_to_release 需要填写 tag"
+            exit 1
+          fi
+          gh release upload "$tag" "${{ env.ASSET }}" --clobber

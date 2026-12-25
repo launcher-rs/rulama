@@ -1,0 +1,67 @@
+# ----------------------------------------------------------------
+# rulama-sys — llama.cpp（ggml 大语言模型推理引擎）的底层 FFI 绑定。
+#
+# 构建流程（见 build.rs）：
+#   1. 用 CMake + Ninja 构建 llama.cpp 的 llama / ggml 静态库（vendored 于 ./llama.cpp）；
+#   2. 用 cc 编译 C shim（capi.cpp）为独立静态库；
+#   3. 用 bindgen 为 capi.h 生成 Rust 绑定（bindings.rs）。
+# ----------------------------------------------------------------
+
+[package]
+name = "rulama-sys"
+description = "llama.cpp（ggml 大语言模型推理引擎）的底层绑定"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# 声明本 crate 链接的本地库名；任何同时声明 links="rulama" 的 crate 会被 Cargo 拒绝，
+# 防止一个程序里出现两份 ggml/llama 导致重复符号。
+links = "rulama"
+build = "build.rs"
+# 发布到 crates.io 时需要包含的文件（llama.cpp 上游源码体积过大，由 gitignore 排除，
+# 通过 submodule / 自动 clone 提供，见 README）。
+include = [
+    "build.rs",
+    "prebuilt_download.rs",
+    "capi.h",
+    "capi.cpp",
+    "bindings.docsrs.rs",
+    "/src",
+    "/examples",
+]
+
+[build-dependencies]
+bindgen.workspace = true # 从 capi.h 生成 Rust FFI 绑定
+cmake.workspace = true   # 用 CMake 构建 llama / ggml 静态库
+cc.workspace = true      # 编译 capi.cpp 并把 C 链接系统库交给它处理
+glob.workspace = true    # 收集 OUT_DIR 下的静态库文件
+flate2 = "1.0"           # prebuilt 归档解压（gzip）
+tar = "0.4"              # prebuilt 归档解压（tar）
+ureq = { version = "2.12", default-features = false, features = ["tls"] } # prebuilt 下载
+serde_json = "1"         # prebuilt 归档 metadata.json 解析
+
+# ------------------------------------------------------------------------
+# 计算后端 / 构建方式 feature。
+# ------------------------------------------------------------------------
+[features]
+default = []
+# 启用 prebuilt 自动下载：从 GitHub Releases 拉取与当前平台/后端/CRT 变体匹配的
+# 预编译归档（tag 默认 v{CARGO_PKG_VERSION}，可用 RULAMA_PREBUILT_TAG/REPO/URL
+# 覆盖），解压缓存到 target/rulama-prebuilt-cache/；找不到/下载失败/身份不符
+# 时回落到本地源码构建。配合 RULAMA_PREBUILT_DIR 则始终使用本地目录。
+prebuilt = []
+# NVIDIA CUDA 后端（与 hip 互斥，build.rs 已硬校验）。
+cuda = []
+# AMD ROCm/HIP 后端。
+hip = []
+# Vulkan 后端（跨厂商 GPU）。
+vulkan = []
+# Apple Metal 后端（Apple 平台默认开启；非 Apple 可用 RULAMA_FORCE_METAL=1 强制）。
+metal = []
+# OpenMP 并行（同步 GGML_OPENMP；crt-static 下强制关闭）。
+openmp = []
+# 针对本机 CPU 指令集优化（GGML_NATIVE=ON；默认 OFF 以保证产物可移植）。
+native = []
+
+[lints]
+workspace = true

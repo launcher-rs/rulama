@@ -1,0 +1,776 @@
+// 构建脚本中 expect/unwrap 是惯用法：环境变量缺失、git/编译命令失败等
+// 都应立即 panic 中止构建并给出明确信息，展开错误链无实际收益。
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::hash_map::DefaultHasher;
+use std::env;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use cmake::Config;
+use glob::glob;
+
+/// `prebuilt` feature 启用时提供自动下载预编译库的模块。
+#[cfg(feature = "prebuilt")]
+mod prebuilt_download;
+
+/// 通过 BUILD_DEBUG 环境变量控制构建脚本调试日志输出。
+macro_rules! debug_log {
+    ($($arg:tt)*) => {
+        if std::env::var("BUILD_DEBUG").is_ok() {
+            println!("cargo:warning=[DEBUG] {}", format!($($arg)*));
+        }
+    };
+}
+
+/// llama.cpp 上游源码树位于 `$CARGO_MANIFEST_DIR/llama.cpp`。
+///
+/// 该目录通常是 git submodule（`.gitmodules` 指向
+/// `https://github.com/ggml-org/llama.cpp.git`），内容不提交进本仓库。
+/// 克隆本项目后需先 `git submodule update --init --recursive`。
+fn llama_src_dir() -> PathBuf {
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    Path::new(&manifest_dir).join("llama.cpp")
+}
+
+/// 上游源码 URL（crates.io 打包场景没有 .git 上下文，无法走 submodule，
+/// 需要用本 URL 直接 clone）。
+const LLAMA_CPP_URL: &str = "https://github.com/ggml-org/llama.cpp.git";
+
+/// 让 cargo 在 submodule 指针变化时重跑构建脚本。
+///
+/// llama.cpp 内容不入库，cargo 无法精准跟踪整个目录（对目录用 rerun-if-changed
+/// 会退化为“总是重跑”）。改跟踪父仓库 `.git/modules/<gitlink 路径>/HEAD`：
+/// `git submodule update` / `git -C llama.cpp checkout|pull` 都会改写它，commit
+/// hash 变化即触发 build.rs 重跑。非常规 .git 布局时退化为跟踪 submodule 目录本身。
+fn emit_submodule_rerun_if_changed() {
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    let crate_dir = Path::new(&manifest_dir).file_name().unwrap_or_default();
+    let head_file = Path::new(&manifest_dir)
+        .join("..")
+        .join(".git")
+        .join("modules")
+        .join(crate_dir)
+        .join("llama.cpp")
+        .join("HEAD");
+    if head_file.is_file() {
+        println!("cargo:rerun-if-changed={}", head_file.display());
+    } else {
+        println!("cargo:rerun-if-changed=llama.cpp");
+    }
+}
+
+/// 确保 `llama.cpp` 源码树存在；缺失时自动获取。
+///
+/// 获取策略：
+/// 1. 源码已存在（`$CARGO_MANIFEST_DIR/llama.cpp`）→ 直接返回；
+/// 2. 处于 git 仓库内 → `git submodule update --init --recursive`；
+/// 3. 否则（如 crates.io 打包验证场景，manifest 目录只读）→ `git clone --depth 1`
+///    到 `OUT_DIR/llama.cpp`（build.rs 只允许写 OUT_DIR）。
+fn ensure_llama_src() -> PathBuf {
+    let manifest_src = llama_src_dir();
+    if manifest_src.join("CMakeLists.txt").exists() {
+        return manifest_src;
+    }
+
+    // 从 manifest 目录向上找 .git，判断是否处于 git 仓库。
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| manifest_src.clone());
+    let mut dir = manifest_dir.clone();
+    let mut in_git_repo = false;
+    loop {
+        if dir.join(".git").exists() {
+            in_git_repo = true;
+            break;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+
+    if in_git_repo {
+        debug_log!("llama.cpp 缺失，执行 git submodule update --init ...");
+        let status = std::process::Command::new("git")
+            .args(["submodule", "update", "--init", "--recursive"])
+            .current_dir(&manifest_dir)
+            .status()
+            .expect("failed to run git submodule update");
+        if status.success() && manifest_src.join("CMakeLists.txt").exists() {
+            return manifest_src;
+        }
+        debug_log!("submodule 更新失败，回退到 git clone");
+    }
+
+    // 不在 git 仓库（或 submodule 不可用）：clone 到 OUT_DIR。
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+    let src_dir = out_dir.join("llama.cpp");
+    if !src_dir.join("CMakeLists.txt").exists() {
+        debug_log!("llama.cpp 缺失，执行 git clone --depth 1 {LLAMA_CPP_URL} 到 OUT_DIR ...");
+        let status = std::process::Command::new("git")
+            .args(["clone", "--depth", "1", LLAMA_CPP_URL])
+            .arg(&src_dir)
+            .status()
+            .expect("failed to run git clone");
+        assert!(
+            status.success() && src_dir.join("CMakeLists.txt").exists(),
+            "无法自动获取 llama.cpp 源码。请确认网络可用，或手动把源码放到 {}",
+            manifest_src.display()
+        );
+    }
+    src_dir
+}
+
+/// 从 Rust 目标三元组推断出粗粒度的操作系统类别。
+fn target_os() -> String {
+    let target = env::var("TARGET").unwrap_or_default();
+    if target.contains("windows") {
+        "windows".to_string()
+    } else if target.contains("apple") {
+        "apple".to_string()
+    } else if target.contains("android") {
+        "android".to_string()
+    } else if target.contains("linux") {
+        "linux".to_string()
+    } else {
+        target
+    }
+}
+
+/// 是否启用了 Rust 目标的 `crt-static`（静态 CRT 链接）。
+///
+/// MSVC 下开启后 cc 编译的 shim 与 Rust std 都是 `/MT`，CMake 构建的 llama/ggml
+/// 若仍是默认 `/MD` 会链接报 LNK2038/LNK2019，因此需强制全目标 `/MT`。
+fn crt_static_enabled() -> bool {
+    env::var("CARGO_CFG_TARGET_FEATURE")
+        .map(|f| f.split(',').any(|s| s.trim() == "crt-static"))
+        .unwrap_or(false)
+}
+
+/// 收集 llama.cpp CMake 构建产出的静态库文件名（去掉前缀/后缀）。
+///
+/// 产出：`llama`、`ggml`、`ggml-base`、`ggml-cpu`，以及可选的各后端库
+/// （`ggml-vulkan` / `ggml-cuda` / `ggml-hip` / `ggml-metal` / `ggml-blas` 等）。
+///
+/// 链接顺序：GNU ld 对静态库单遍从左到右解析，被依赖者在前会漏符号；
+/// 因此 `llama` 固定排首位，其余按字母序稳定输出。
+fn extract_static_lib_names(search_dirs: &[PathBuf], os: &str) -> Vec<String> {
+    let ext = match os {
+        "windows" => "*.lib",
+        _ => "*.a",
+    };
+    let mut names: Vec<String> = Vec::new();
+    for dir in search_dirs {
+        let pattern = dir.join("**").join(ext).to_string_lossy().into_owned();
+        for entry in glob(&pattern).expect("构建 lib glob 失败") {
+            let Ok(path) = entry else { continue };
+            // 跳过 CMake 内部产物（编译器探测归档等）。
+            if path.components().any(|c| c.as_os_str() == "CMakeFiles") {
+                continue;
+            }
+            let Some(stem) = path.file_stem() else {
+                continue;
+            };
+            let mut name = stem.to_string_lossy().into_owned();
+            if name.starts_with("lib") {
+                name = name.strip_prefix("lib").unwrap_or(&name).to_string();
+            }
+            if name.ends_with("-static") {
+                name = name.strip_suffix("-static").unwrap_or(&name).to_string();
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    if let Some(i) = names.iter().position(|n| n == "llama") {
+        let llama = names.remove(i);
+        names.insert(0, llama);
+    }
+    names
+}
+
+/// 为发现的每个静态库输出 `cargo:rustc-link-lib=static=` 指令。
+fn link_static_libs(names: &[String]) {
+    if !names.iter().any(|n| n == "llama") {
+        println!(
+            "cargo:warning=未找到 llama 静态库（找到: {:?}），最终链接可能失败；\
+             若走预编译路径请检查归档是否完整（含 llama*.lib/*.a）",
+            names
+        );
+    }
+    for name in names {
+        println!("cargo:rustc-link-lib=static={}", name);
+    }
+}
+
+/// 解析 `RULAMA_PREBUILT_DIR` 环境变量指向的预编译库目录。
+///
+/// 目录应包含 llama.cpp 的静态库归档（llama / ggml 等），可放在 `<dir>`、
+/// `<dir>/lib`、`<dir>/lib64` 或 `<dir>/bin`。设置后跳过整个 CMake 构建，
+/// 仅编译 C shim 与生成绑定。
+///
+/// 若未设置该变量，且启用了 `prebuilt` feature，则尝试从 GitHub Releases
+/// 自动下载匹配当前平台/后端的归档（见 `prebuilt_download` 模块）。
+fn resolve_prebuilt_directory() -> Option<PathBuf> {
+    if let Ok(raw) = env::var("RULAMA_PREBUILT_DIR")
+        && !raw.is_empty()
+    {
+        let dir = PathBuf::from(&raw);
+        if !dir.is_dir() {
+            panic!("RULAMA_PREBUILT_DIR 指向的目录不存在：{}", dir.display());
+        }
+        return Some(dir);
+    }
+
+    #[cfg(feature = "prebuilt")]
+    {
+        let target = env::var("TARGET").unwrap_or_default();
+        prebuilt_download::ensure_prebuilt(&target)
+    }
+
+    #[cfg(not(feature = "prebuilt"))]
+    {
+        None
+    }
+}
+
+/// 定位 CUDA Toolkit 的库目录（`lib/x64` 或 `lib64`）。
+fn cuda_toolkit_lib_dir(os: &str) -> Option<PathBuf> {
+    let env_root: Option<PathBuf> = env::var("CUDA_PATH")
+        .ok()
+        .or_else(|| {
+            let mut versions: Vec<String> = env::vars()
+                .filter_map(|(k, v)| k.strip_prefix("CUDA_PATH_V").map(|_| v))
+                .collect();
+            versions.sort();
+            versions.pop()
+        })
+        .map(PathBuf::from);
+    let from_nvcc = env::var("PATH").ok().and_then(|path| {
+        let nvcc_name = if os == "windows" { "nvcc.exe" } else { "nvcc" };
+        env::split_paths(&path)
+            .map(|d| d.join(nvcc_name))
+            .find(|p| p.is_file())
+            .and_then(|p| {
+                p.parent()
+                    .and_then(|d| d.parent())
+                    .map(std::path::Path::to_path_buf)
+            })
+    });
+    let common = || -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = match os {
+            "windows" => glob("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*")
+                .ok()?
+                .filter_map(std::result::Result::ok)
+                .collect(),
+            "linux" => vec![PathBuf::from("/usr/local/cuda")],
+            _ => vec![],
+        };
+        candidates.into_iter().max()
+    };
+    let root = env_root.or(from_nvcc).or_else(common)?;
+    let lib = if os == "windows" {
+        root.join("lib").join("x64")
+    } else {
+        root.join("lib64")
+    };
+    lib.is_dir().then_some(lib)
+}
+
+/// CUDA feature 启用时为最终链接补上 CUDA 运行时库。
+///
+/// llama/ggml-cuda 以静态库参与链接，它们在 CMake 里 PRIVATE 声明的 CUDA 依赖
+/// 不会传导到最终可执行文件，因此这里显式输出。
+fn emit_cuda_links(os: &str) {
+    if !cfg!(feature = "cuda") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=PATH");
+    for (key, _) in env::vars() {
+        if key.starts_with("CUDA_PATH_V") {
+            println!("cargo:rerun-if-env-changed={key}");
+        }
+    }
+    let lib_dir = cuda_toolkit_lib_dir(os).unwrap_or_else(|| {
+        panic!(
+            "cuda feature 已启用但未找到 CUDA Toolkit。请安装 CUDA Toolkit >= 12.0，\
+             并确保 CUDA_PATH 环境变量可用（如 C:\\Program Files\\NVIDIA GPU \
+             Computing Toolkit\\CUDA\\v12.4）"
+        )
+    });
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    for lib in ["cudart", "cublas", "cublasLt", "cuda"] {
+        println!("cargo:rustc-link-lib={}", lib);
+    }
+    debug_log!("CUDA 链接库目录: {}", lib_dir.display());
+}
+
+/// 定位 Vulkan SDK 的库目录（Windows 为 `Lib`）。
+fn vulkan_sdk_lib_dir(os: &str) -> Option<PathBuf> {
+    let from_env = env::var("VULKAN_SDK").ok().map(PathBuf::from);
+    let common = || -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = match os {
+            "windows" => glob("C:/VulkanSDK/v*")
+                .ok()?
+                .filter_map(std::result::Result::ok)
+                .collect(),
+            _ => vec![],
+        };
+        candidates.into_iter().max()
+    };
+    let root = from_env.or_else(common)?;
+    let lib = if os == "windows" {
+        root.join("Lib")
+    } else {
+        root.join("lib")
+    };
+    lib.is_dir().then_some(lib)
+}
+
+/// vulkan feature 启用时为最终链接补上 Vulkan loader 库。
+fn emit_vulkan_links(os: &str) {
+    if !cfg!(feature = "vulkan") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    let lib_name = if os == "windows" {
+        "vulkan-1"
+    } else {
+        "vulkan"
+    };
+    if let Some(lib_dir) = vulkan_sdk_lib_dir(os) {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        debug_log!("Vulkan loader 库目录: {}", lib_dir.display());
+    } else {
+        println!(
+            "cargo:warning=vulkan feature 已启用但未找到 Vulkan SDK。请安装 LunarG Vulkan SDK，\
+             或设置 VULKAN_SDK 环境变量，否则最终链接会因缺 vk* 符号失败（LNK2019）"
+        );
+    }
+    println!("cargo:rustc-link-lib={}", lib_name);
+}
+
+/// hip feature 启用时为最终链接补上 ROCm 运行时库。
+fn emit_hip_links() {
+    if !cfg!(feature = "hip") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    let root = env::var("ROCM_PATH")
+        .map(PathBuf::from)
+        .or_else(|_| env::var("HIP_PATH").map(PathBuf::from))
+        .ok()
+        .or_else(|| {
+            let p = PathBuf::from("/opt/rocm");
+            p.is_dir().then_some(p)
+        });
+    let lib_dir = root.map(|r| r.join("lib"));
+    match lib_dir.filter(|d| d.is_dir()) {
+        Some(dir) => {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            for lib in ["amdhip64", "rocblas", "hipblas"] {
+                println!("cargo:rustc-link-lib={}", lib);
+            }
+            debug_log!("HIP 链接库目录: {}", dir.display());
+        }
+        None => {
+            println!(
+                "cargo:warning=hip feature 已启用但未找到 ROCm（ROCM_PATH/HIP_PATH//opt/rocm），\
+                 未补 amdhip64/rocblas/hipblas 链接，最终链接可能缺符号"
+            );
+        }
+    }
+}
+
+/// metal feature（或 Apple 平台）启用时为最终链接补上系统框架。
+fn emit_metal_links(os: &str) {
+    let force_metal = env::var("RULAMA_FORCE_METAL")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let metal_on = cfg!(feature = "metal") || os == "apple" || force_metal;
+    if !metal_on || os == "windows" {
+        return;
+    }
+    for fw in ["Foundation", "Metal", "CoreFoundation"] {
+        println!("cargo:rustc-link-lib=framework={}", fw);
+    }
+}
+
+/// 输出平台相关的系统库链接指令（CMake 路径与预编译路径共用）。
+fn emit_platform_links(os: &str) {
+    if os == "windows" {
+        // ggml-cpu 在 Windows 上可能用到系统 DLL 的导入库；补齐以防 LNK2019。
+        println!("cargo:rustc-link-lib=advapi32");
+        if cfg!(feature = "openmp") && !crt_static_enabled() {
+            // MSVC 的 OpenMP 运行时导入库（vcomp140.dll）。
+            println!("cargo:rustc-link-lib=vcomp");
+        }
+    } else if os == "linux" || os == "android" {
+        println!("cargo:rustc-link-lib=m");
+        if cfg!(feature = "openmp") {
+            println!("cargo:rustc-link-lib=gomp");
+        }
+    }
+
+    emit_cuda_links(os);
+    emit_hip_links();
+    emit_vulkan_links(os);
+    emit_metal_links(os);
+}
+
+/// 编译 C shim（capi.cpp）为独立静态库 `rulama_capi`。
+///
+/// 需要 llama.cpp 源码头文件（llama.h 及 ggml 头），因此 prebuilt 旁路也依赖
+/// `ensure_llama_src()` 的源码树；只是不进行 CMake 构建。
+fn compile_capi_shim(manifest_dir: &Path, src_dir: &Path, os: &str) {
+    let mut cpp = cc::Build::new();
+    cpp.cpp(true)
+        .file(manifest_dir.join("capi.cpp"))
+        .include(src_dir.join("include"))
+        .include(src_dir.join("ggml").join("include"))
+        .pic(true);
+    if os == "windows" {
+        // MSVC 使用 /std:c++17；同时开启 /utf-8（capi.cpp 含中文注释）。
+        cpp.flag("/std:c++17").flag("/utf-8").flag("/EHsc");
+    } else {
+        cpp.flag_if_supported("-std=c++17");
+    }
+    if !cfg!(feature = "openmp") {
+        cpp.flag_if_supported("-fno-openmp");
+    }
+    cpp.compile("rulama_capi");
+}
+
+/// 用 bindgen 为 capi.h 生成 Rust FFI 绑定，写入 OUT_DIR/bindings.rs。
+fn generate_bindings(manifest_dir: &Path, out_dir: &Path, os: &str) {
+    let mut bindings_builder = bindgen::Builder::default()
+        .header(manifest_dir.join("capi.h").to_str().unwrap())
+        .allowlist_function("rulama_.*")
+        .allowlist_type("rulama_.*")
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .derive_partialeq(true);
+
+    // MSVC 目标下，把编译器（cc crate 探测到的）INCLUDE 环境变量透传给
+    // bindgen 的 clang，否则标准头文件无法解析。
+    if os == "windows" {
+        let cc = cc::Build::new();
+        let compiler = cc.try_get_compiler().expect("探测 C 编译器失败");
+        if let Some((_, include_env)) = compiler
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("INCLUDE"))
+        {
+            for inc in include_env
+                .to_string_lossy()
+                .split(';')
+                .filter(|s| !s.is_empty())
+            {
+                bindings_builder = bindings_builder.clang_arg("-isystem").clang_arg(inc);
+            }
+        }
+        let target = env::var("TARGET").unwrap_or_default();
+        bindings_builder = bindings_builder
+            .clang_arg(format!("--target={}", target))
+            .clang_arg("-fms-compatibility")
+            .clang_arg("-fms-extensions");
+    }
+
+    let bindings = bindings_builder.generate().expect("生成 capi 绑定失败");
+    bindings
+        .write_to_file(out_dir.join("bindings.rs"))
+        .expect("写入 bindings.rs 失败");
+}
+
+fn main() {
+    // docs.rs 专用旁路（必须放最前）：沙箱无网络，且 crates.io 包不含
+    // `llama.cpp` 子模块源码，既做不了 CMake 构建也跑不了 bindgen（缺上游
+    // 头文件）。rustdoc 只需类型声明、无需链接，此处直接把随包附带的预生成
+    // 绑定（`bindings.docsrs.rs`）拷入 OUT_DIR 后返回，不输出任何链接指令。
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if env::var("DOCS_RS").is_ok() {
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=bindings.docsrs.rs");
+        let manifest_dir =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"));
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+        std::fs::copy(
+            manifest_dir.join("bindings.docsrs.rs"),
+            out_dir.join("bindings.rs"),
+        )
+        .expect("拷贝 docs.rs 预生成绑定失败");
+        return;
+    }
+
+    // cuda 与 hip 互斥：上游 CMake 同时启用会报错，这里提前拦截并指明 feature。
+    if cfg!(feature = "cuda") && cfg!(feature = "hip") {
+        panic!("feature `cuda` 与 `hip` 互斥，不可同时启用（上游 CMake 会报错）");
+    }
+
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=capi.h");
+    println!("cargo:rerun-if-changed=capi.cpp");
+    emit_submodule_rerun_if_changed();
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_DIR");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_TAG");
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_REPO");
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_URL");
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_API");
+    println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_OFF");
+    println!("cargo:rerun-if-env-changed=RULAMA_FORCE_METAL");
+    println!("cargo:rerun-if-env-changed=GITHUB_TOKEN");
+    println!("cargo:rerun-if-env-changed=GH_TOKEN");
+
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
+    let manifest_dir = PathBuf::from(&manifest_dir);
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let os = target_os();
+    let crt_static = crt_static_enabled();
+
+    // ------------------------------------------------------------------
+    // 可选预编译旁路：设置 RULAMA_PREBUILT_DIR 或启用 prebuilt feature 后
+    // 跳过整个 CMake 构建，直接链接外部提供的 llama/ggml 静态库。
+    // 仍依赖 llama.cpp 源码头文件编译 C shim（capi.cpp）。
+    // ------------------------------------------------------------------
+    if let Some(prebuilt_dir) = resolve_prebuilt_directory() {
+        println!(
+            "cargo:warning=使用预编译 llama.cpp 静态库：{}（跳过 CMake 构建）",
+            prebuilt_dir.display()
+        );
+
+        let src_dir = ensure_llama_src();
+
+        let mut search_dirs = vec![
+            prebuilt_dir.clone(),
+            prebuilt_dir.join("lib"),
+            prebuilt_dir.join("lib64"),
+            prebuilt_dir.join("bin"),
+        ];
+        search_dirs.retain(|d| d.is_dir());
+        for d in &search_dirs {
+            println!("cargo:rustc-link-search=native={}", d.display());
+        }
+        debug_log!("prebuilt 链接搜索目录: {:?}", search_dirs);
+
+        let lib_names = extract_static_lib_names(&search_dirs, &os);
+        assert!(
+            lib_names.iter().any(|n| n == "llama"),
+            "RULAMA_PREBUILT_DIR 下未找到 llama 静态库（找到: {:?}）",
+            lib_names
+        );
+        link_static_libs(&lib_names);
+        debug_log!("prebuilt 静态库: {:?}", lib_names);
+
+        emit_platform_links(&os);
+        compile_capi_shim(&manifest_dir, &src_dir, &os);
+        generate_bindings(&manifest_dir, &out_dir, &os);
+        return;
+    }
+
+    let src_dir = ensure_llama_src();
+
+    // ------------------------------------------------------------------
+    // Windows 路径长度规避：MSVC 工具链在路径超过 ~250 字符时会失败，
+    // 构建目录嵌套较深时把 CMake 构建目录重定向到系统临时目录下的短路径
+    // （按 OUT_DIR 哈希取唯一子目录，保住跨构建的增量缓存）。
+    // ------------------------------------------------------------------
+    const MAX_SAFE_PATH: usize = 240;
+    let build_root = out_dir.join("build");
+    let projected_len = build_root.to_string_lossy().len();
+    let cmake_dir = if projected_len > MAX_SAFE_PATH {
+        let mut h = DefaultHasher::new();
+        out_dir.to_string_lossy().hash(&mut h);
+        let short = std::env::temp_dir().join(format!("rlb{:012x}", h.finish()));
+        println!(
+            "cargo:warning=构建路径过长（预计 {} 字符），CMake 构建目录重定向到 {}",
+            projected_len,
+            short.display()
+        );
+        short
+    } else {
+        out_dir.clone()
+    };
+
+    // ------------------------------------------------------------------
+    // 1. 用 CMake 构建 llama.cpp 的 llama / ggml 静态库。
+    //    强制使用 Ninja 生成器，保证单一配置（single-config）的输出布局。
+    // ------------------------------------------------------------------
+    let mut config = Config::new(&src_dir);
+    config.generator("Ninja");
+    if cmake_dir != out_dir {
+        config.out_dir(&cmake_dir);
+    }
+
+    // 透传 GGML_*/LLAMA_*/CMAKE_* 环境变量，方便下游用户按需微调，而无需修改
+    // 本脚本。必须先于下方显式 define：cmake 命令行后出现的 -D 覆盖先出现的。
+    for (key, value) in env::vars() {
+        if key.starts_with("GGML_") || key.starts_with("LLAMA_") || key.starts_with("CMAKE_") {
+            if key == "GGML_OPENMP" {
+                println!(
+                    "cargo:warning=忽略环境透传 {key}（由 `openmp` feature 与 crt-static 逻辑统一控制）"
+                );
+                continue;
+            }
+            println!("cargo:rerun-if-env-changed={key}");
+            config.define(&key, &value);
+        }
+    }
+
+    // MSVC 目标下全局注入编译选项，并处理 crt-static（与 audio-cpp-rs 同口径）。
+    if os == "windows" {
+        config.cxxflag("/utf-8").cxxflag("/EHsc");
+        config.cflag("/utf-8");
+        if crt_static {
+            let profile = env::var("RULAMA_LIB_PROFILE").unwrap_or_else(|_| "Release".to_string());
+            let runtime = if profile.contains("Debug") {
+                "MultiThreadedDebug"
+            } else {
+                "MultiThreaded"
+            };
+            config.define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW");
+            config.define("CMAKE_MSVC_RUNTIME_LIBRARY", runtime);
+            println!(
+                "cargo:warning=crt-static 已启用：CMake 全目标强制 /MT（{}）",
+                runtime
+            );
+        }
+    }
+
+    // 只构建库本身，关闭示例/工具/测试/服务端，避免无关目标进入构建图。
+    config.define("BUILD_SHARED_LIBS", "OFF");
+    config.define("LLAMA_BUILD_TESTS", "OFF");
+    config.define("LLAMA_BUILD_TOOLS", "OFF");
+    config.define("LLAMA_BUILD_EXAMPLES", "OFF");
+    config.define("LLAMA_BUILD_SERVER", "OFF");
+    config.define("LLAMA_BUILD_APP", "OFF");
+    config.define("LLAMA_BUILD_COMMON", "OFF");
+    config.define("LLAMA_BUILD_UI", "OFF");
+    config.define("LLAMA_BUILD_MTMD", "OFF");
+    config.define("LLAMA_OPENSSL", "OFF");
+
+    // 后端选项由 Cargo feature 映射（与工作区 feature 划分保持一致）。
+    config.define(
+        "GGML_CUDA",
+        if cfg!(feature = "cuda") { "ON" } else { "OFF" },
+    );
+    config.define("GGML_HIP", if cfg!(feature = "hip") { "ON" } else { "OFF" });
+    config.define(
+        "GGML_VULKAN",
+        if cfg!(feature = "vulkan") {
+            "ON"
+        } else {
+            "OFF"
+        },
+    );
+    // RULAMA_FORCE_METAL：强制开关，用于非 Apple 平台交叉实验。
+    let force_metal = env::var("RULAMA_FORCE_METAL")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let metal_on = cfg!(feature = "metal") || (os == "apple") || force_metal;
+    config.define("GGML_METAL", if metal_on { "ON" } else { "OFF" });
+    // OpenMP：MSVC 的 OpenMP 运行时只有 DLL 版（vcomp140，无静态库），因此
+    // crt-static（静态 CRT）下必须彻底关闭。
+    let openmp_on = cfg!(feature = "openmp") && !(crt_static && os == "windows");
+    config.define("GGML_OPENMP", if openmp_on { "ON" } else { "OFF" });
+    if crt_static && os == "windows" && cfg!(feature = "openmp") {
+        println!(
+            "cargo:warning=crt-static 已启用：MSVC OpenMP 运行时无静态版（vcomp140.dll），强制关闭 OpenMP"
+        );
+    }
+    // 默认关闭 GGML_NATIVE，保证产物可移植；启用 `native` feature 才针对本机优化。
+    config.define(
+        "GGML_NATIVE",
+        if cfg!(feature = "native") {
+            "ON"
+        } else {
+            "OFF"
+        },
+    );
+
+    // 把所有静态归档统一输出到 OUT_DIR/lib，便于后续 glob 收集与链接。
+    config.define(
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY",
+        cmake_dir.join("lib").to_string_lossy().into_owned(),
+    );
+
+    // 用 cc crate 探测 MSVC 编译器，把正确解析出的 INCLUDE/LIB/PATH 环境注入
+    // CMake 子进程，避免未运行 vcvarsall 的 shell 下找不到标准头。
+    if os == "windows" {
+        let cc = cc::Build::new();
+        let compiler = cc.try_get_compiler().expect("探测 C 编译器失败");
+        for (key, value) in compiler.get_envs().filter(|(k, _)| {
+            let k = k.to_string_lossy();
+            k.eq_ignore_ascii_case("INCLUDE")
+                || k.eq_ignore_ascii_case("LIB")
+                || k.eq_ignore_ascii_case("PATH")
+        }) {
+            debug_log!(
+                "注入 MSVC 环境变量 {}={}",
+                key.to_string_lossy(),
+                value.to_string_lossy()
+            );
+            config.env(key, value);
+        }
+    }
+
+    let profile = env::var("RULAMA_LIB_PROFILE").unwrap_or_else(|_| "Release".to_string());
+    let build_dir = config
+        .profile(&profile)
+        .build_target("llama")
+        .very_verbose(env::var("CMAKE_VERBOSE").is_ok())
+        .always_configure(true)
+        .build();
+
+    println!("cargo:rerun-if-env-changed=RULAMA_LIB_PROFILE");
+
+    // cmake crate 会把归档放在 cmake_dir/lib（及 lib64）；多配置生成器下
+    // 还会出现 cmake_dir/lib/<Config> 子目录。全部加入链接搜索路径。
+    let mut search_dirs = vec![
+        cmake_dir.join("lib"),
+        cmake_dir.join("lib64"),
+        build_dir.clone(),
+    ];
+    debug_log!(
+        "out_dir={} cmake_dir={} build_dir={}",
+        out_dir.display(),
+        cmake_dir.display(),
+        build_dir.display()
+    );
+    search_dirs.retain(|d| d.is_dir());
+    for cfg in ["Release", "RelWithDebInfo", "Debug"] {
+        for base in [&cmake_dir, &build_dir] {
+            let d = base.join("lib").join(cfg);
+            if d.is_dir() {
+                search_dirs.push(d);
+            }
+        }
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for d in &search_dirs {
+        if !seen.contains(d) {
+            println!("cargo:rustc-link-search=native={}", d.display());
+            seen.push(d.clone());
+        }
+    }
+
+    let lib_names = extract_static_lib_names(&search_dirs, &os);
+    assert!(
+        lib_names.iter().any(|n| n == "llama"),
+        "在 OUT_DIR 下未找到 llama 静态库（找到: {:?}）",
+        lib_names
+    );
+    link_static_libs(&lib_names);
+    debug_log!("发现的静态库: {:?}", lib_names);
+
+    emit_platform_links(&os);
+
+    // 2. 用 cc crate 编译 C shim（capi.cpp），以独立静态库形式提供 C ABI 符号。
+    compile_capi_shim(&manifest_dir, &src_dir, &os);
+
+    // 3. 用 bindgen 为 C shim 生成 Rust 绑定。
+    generate_bindings(&manifest_dir, &out_dir, &os);
+}

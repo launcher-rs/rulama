@@ -1,0 +1,14 @@
+# 构建产物
+/target
+
+# IDE 配置
+.idea
+.vscode
+
+# 零散的编译中间文件
+*.obj
+*.o
+
+# 本地测试用模型权重（体积巨大，不入库）
+*.gguf
+models/

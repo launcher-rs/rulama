@@ -1,0 +1,38 @@
+# ----------------------------------------------------------------
+# rulama — llama.cpp 的高层、安全 Rust 封装。
+#
+# 提供类型安全的 Model / Context / Sampler API 与生成循环，
+# 内部依赖唯一的 rulama-sys FFI crate。
+#
+# 下列 feature 全部转发给 rulama-sys，含义与用法见该 crate 的
+# Cargo.toml 中对应注释（计算后端可叠加）。
+# ----------------------------------------------------------------
+
+[package]
+name = "rulama"
+description = "llama.cpp（ggml 大语言模型推理引擎）的高层安全 Rust 封装"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rulama-sys = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[features]
+default = []
+# 转发给 rulama-sys：启用 prebuilt 自动下载（见其 Cargo.toml 说明）。
+prebuilt = ["rulama-sys/prebuilt"]
+# 转发给 rulama-sys 的计算后端 / 构建选项 feature。
+cuda = ["rulama-sys/cuda"]
+hip = ["rulama-sys/hip"]
+vulkan = ["rulama-sys/vulkan"]
+metal = ["rulama-sys/metal"]
+openmp = ["rulama-sys/openmp"]
+native = ["rulama-sys/native"]
+
+[lints]
+workspace = true
