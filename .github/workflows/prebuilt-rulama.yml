@@ -58,21 +58,46 @@ jobs:
           notes="Release $TAG_NAME：附带预编译 llama.cpp 静态库（文件名含 submodule commit；包内 metadata.json 记录 target/backend/crate_version/llama_commit）。"
           gh release create "$TAG_NAME" --title "$TAG_NAME" --notes "$notes"
 
+  plan:
+    name: Plan prebuilt matrix
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute matrix
+        id: plan
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          items = [
+              {"label": "linux-x64-cpu",    "platform": "linux",   "runner": "ubuntu-24.04",     "target": "x86_64-unknown-linux-gnu",  "os": "linux",   "backend": "cpu",    "features": ""},
+              {"label": "linux-x64-vulkan", "platform": "linux",   "runner": "ubuntu-24.04",     "target": "x86_64-unknown-linux-gnu",  "os": "linux",   "backend": "vulkan", "features": "vulkan"},
+              {"label": "linux-arm64-cpu",  "platform": "linux",   "runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "os": "linux",   "backend": "cpu",    "features": ""},
+              {"label": "windows-x64-cpu",  "platform": "windows", "runner": "windows-2022",     "target": "x86_64-pc-windows-msvc",    "os": "windows", "backend": "cpu",    "features": ""},
+              {"label": "windows-x64-vulkan", "platform": "windows", "runner": "windows-2022",   "target": "x86_64-pc-windows-msvc",    "os": "windows", "backend": "vulkan", "features": "vulkan"},
+              {"label": "macos-arm64-metal", "platform": "macos",  "runner": "macos-14",         "target": "aarch64-apple-darwin",      "os": "macos",   "backend": "metal",  "features": "metal"},
+          ]
+          platform = (os.environ.get("PLATFORM") or "all").strip()
+          selected = [i for i in items if platform in ("", "all", i["platform"])]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"build={str(bool(selected)).lower()}\n")
+              fh.write("matrix=" + json.dumps({"include": selected}) + "\n")
+          print(f"platform={platform!r}, selected={[i['label'] for i in selected]}")
+          PY
+
   build:
     name: ${{ matrix.label }}
-    needs: prepare-release
-    if: ${{ (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') && (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == matrix.platform) }}
+    needs: [prepare-release, plan]
+    if: ${{ needs.plan.outputs.build == 'true' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { label: "linux-x64-cpu",    platform: linux,   runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  os: linux,   backend: cpu,    features: "" }
-          - { label: "linux-x64-vulkan", platform: linux,   runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  os: linux,   backend: vulkan, features: "vulkan" }
-          - { label: "linux-arm64-cpu",  platform: linux,   runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, os: linux,   backend: cpu,    features: "" }
-          - { label: "windows-x64-cpu",  platform: windows, runner: windows-2022,     target: x86_64-pc-windows-msvc,    os: windows, backend: cpu,    features: "" }
-          - { label: "windows-x64-vulkan", platform: windows, runner: windows-2022,   target: x86_64-pc-windows-msvc,    os: windows, backend: vulkan, features: "vulkan" }
-          - { label: "macos-arm64-metal", platform: macos,  runner: macos-14,         target: aarch64-apple-darwin,      os: macos,   backend: metal,  features: "metal" }
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +111,19 @@ jobs:
           if [[ "${{ matrix.features }}" == *vulkan* ]]; then
             sudo apt-get install -y libvulkan-dev glslang-tools spirv-headers glslc
           fi
+
+      - name: Detect MSVC version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $root) { throw "未找到 Visual Studio C++ 工具链（vswhere 返回空）" }
+          $verDir = Get-ChildItem (Join-Path $root 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $major = [int]($verDir.Name.Split('.')[1])
+          $msvc = 1900 + $major
+          "MSVC_VER=$msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "MSVC toolset $($verDir.Name) -> _MSC_VER=$msvc"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -102,6 +140,24 @@ jobs:
           else
             cargo build -p rulama-sys --release --target ${{ matrix.target }}
           fi
+
+      - name: Verify requested backend was actually enabled
+        if: matrix.backend != 'cpu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache=$(find "target/${{ matrix.target }}/release/build" -name CMakeCache.txt | head -n 1)
+          if [ -z "$cache" ]; then
+            echo "::error::未找到 CMakeCache.txt，无法确认后端"
+            exit 1
+          fi
+          key="GGML_$(echo '${{ matrix.backend }}' | tr '[:lower:]' '[:upper:]')"
+          if ! grep -q "^${key}:BOOL=ON" "$cache"; then
+            echo "::error::后端 ${{ matrix.backend }} 未启用（${key} 缺失或为 OFF）："
+            grep -i "$key" "$cache" || true
+            exit 1
+          fi
+          echo "已确认 ${key}:BOOL=ON（$cache）"
 
       - name: Package prebuilt archive
         shell: bash
@@ -121,21 +177,38 @@ jobs:
           # 归档位于 rulama-sys 的 OUT_DIR/lib（可能含子目录）
           find "$out_root" -path '*/out/lib/*' \( -name '*.a' -o -name '*.lib' \) -exec cp -v {} "$staging/lib/" \;
           ls -la "$staging/lib"
+          # 自带头文件：使用方开 prebuilt 时无需再拉取 llama.cpp 源码
+          mkdir -p "$staging/include" "$staging/ggml/include"
+          cp -v rulama-sys/llama.cpp/include/*.h "$staging/include/"
+          cp -v rulama-sys/llama.cpp/ggml/include/*.h "$staging/ggml/include/"
+          if ! ls "$staging/lib" | grep -q '^llama'; then
+            echo "::error::归档中未找到 llama 静态库"
+            exit 1
+          fi
+          if [ "$BACKEND" = "vulkan" ] && ! ls "$staging/lib" | grep -qi 'ggml-vulkan'; then
+            echo "::error::vulkan 归档中未找到 ggml-vulkan 库"
+            exit 1
+          fi
+          if [ "$BACKEND" = "metal" ] && ! ls "$staging/lib" | grep -qi 'ggml-metal'; then
+            echo "::error::metal 归档中未找到 ggml-metal 库"
+            exit 1
+          fi
 
-          cat > "$staging/metadata.json" <<EOF
-          {
-            "llama_commit": "${llama_commit}",
-            "crate_version": "${crate_version}",
-            "target": "${TARGET_TRIPLE}",
-            "backend": "${BACKEND}"
-          }
-          EOF
-
+          extra=""
+          crt=""
           if [ "$OS_NAME" = "windows" ]; then
             crt="-md"
-          else
-            crt=""
+            if [ -z "${MSVC_VER:-}" ]; then
+              echo "::error::Windows 打包缺少 MSVC_VER（Detect MSVC version 步骤未生效）"
+              exit 1
+            fi
+            extra=",\"msvc_ver\":${MSVC_VER}"
           fi
+
+          printf '{"llama_commit":"%s","crate_version":"%s","target":"%s","backend":"%s"%s}\n' \
+            "$llama_commit" "$crate_version" "$TARGET_TRIPLE" "$BACKEND" "$extra" > "$staging/metadata.json"
+          cat "$staging/metadata.json"
+
           asset="rulama-prebuilt-${OS_NAME}-${TARGET_TRIPLE}-${BACKEND}${crt}-static-${commit12}.tar.gz"
           tar -czf "$asset" -C "$staging" .
           echo "ASSET=$asset" >> "$GITHUB_ENV"

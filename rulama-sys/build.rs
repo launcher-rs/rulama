@@ -37,6 +37,13 @@ fn llama_src_dir() -> PathBuf {
 /// 需要用本 URL 直接 clone）。
 const LLAMA_CPP_URL: &str = "https://github.com/ggml-org/llama.cpp.git";
 
+/// 固定的 llama.cpp 上游 commit（镜像 git submodule 的 gitlink）。
+///
+/// 只用于“registry 包 / 无 submodule”场景的 clone 兜底：必须检出与
+/// `metadata.json.llama_commit` 一致的版本，否则 ABI 与发布标签会脱节。
+/// 升级 submodule 时同步更新本常量（见 AGENTS.md 升级检查清单）。
+const LLAMA_CPP_COMMIT: &str = "5090ef2882aa8c665218b633b840ef48afd186c0";
+
 /// 让 cargo 在 submodule 指针变化时重跑构建脚本。
 ///
 /// llama.cpp 内容不入库，cargo 无法精准跟踪整个目录（对目录用 rerun-if-changed
@@ -134,23 +141,71 @@ fn ensure_llama_src() -> PathBuf {
         debug_log!("submodule 更新失败，回退到 git clone");
     }
 
-    // 不在 git 仓库（或 submodule 不可用）：clone 到 OUT_DIR。
+    // 不在 git 仓库（或 submodule 不可用）：检出固定 commit 到 OUT_DIR。
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR 未设置"));
     let src_dir = out_dir.join("llama.cpp");
     if !src_dir.join("CMakeLists.txt").exists() {
-        debug_log!("llama.cpp 缺失，执行 git clone --depth 1 {LLAMA_CPP_URL} 到 OUT_DIR ...");
-        let status = std::process::Command::new("git")
-            .args(["clone", "--depth", "1", LLAMA_CPP_URL])
-            .arg(&src_dir)
-            .status()
-            .expect("failed to run git clone");
+        debug_log!("llama.cpp 缺失，按固定 commit {LLAMA_CPP_COMMIT} 获取源码到 OUT_DIR ...");
+        let ok = fetch_pinned_llama(&src_dir);
         assert!(
-            status.success() && src_dir.join("CMakeLists.txt").exists(),
-            "无法自动获取 llama.cpp 源码。请确认网络可用，或手动把源码放到 {}",
+            ok && src_dir.join("CMakeLists.txt").exists(),
+            "无法自动获取 llama.cpp 源码（commit {LLAMA_CPP_COMMIT}）。请确认网络可用，\
+             或手动把源码放到 {}",
             manifest_src.display()
         );
     }
     src_dir
+}
+
+/// 按 [`LLAMA_CPP_COMMIT`] 检出精确版本的 llama.cpp 到 `dest`。
+///
+/// 先尝试 `git init` + `git fetch --depth 1 origin <commit>`（只取需要的 commit）；
+/// 若服务器不支持按 SHA 拉取，退回完整 clone 后再 `checkout <commit>`。
+/// 返回 `true` 表示 `dest/CMakeLists.txt` 可用。
+fn fetch_pinned_llama(dest: &Path) -> bool {
+    let run = |args: &[&str], dir: Option<&Path>| -> bool {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args);
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+
+    let _ = std::fs::remove_dir_all(dest);
+    if std::fs::create_dir_all(dest).is_err() {
+        return false;
+    }
+    run(&["init", "-q"], Some(dest));
+    run(&["remote", "add", "origin", LLAMA_CPP_URL], Some(dest));
+    if run(
+        &["fetch", "--depth", "1", "origin", LLAMA_CPP_COMMIT],
+        Some(dest),
+    ) && run(&["checkout", "-q", "FETCH_HEAD"], Some(dest))
+    {
+        return true;
+    }
+
+    debug_log!("按 SHA 拉取失败，退回 clone + checkout {LLAMA_CPP_COMMIT}");
+    let _ = std::fs::remove_dir_all(dest);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let dir_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("llama.cpp");
+    if !run(
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            LLAMA_CPP_URL,
+            dir_name,
+        ],
+        Some(parent),
+    ) {
+        return false;
+    }
+    run(&["checkout", "-q", LLAMA_CPP_COMMIT], Some(dest))
 }
 
 /// 从 Rust 目标三元组推断出粗粒度的操作系统类别。
@@ -651,7 +706,16 @@ fn main() {
             prebuilt_dir.display()
         );
 
-        let src_dir = ensure_llama_src();
+        // 预编译归档若自带头文件（include/llama.h + ggml/include/），直接用归档内
+        // 头文件编译 C shim，无需 llama.cpp 源码；旧归档不含头文件时回落获取源码。
+        let has_headers = prebuilt_dir.join("include").join("llama.h").is_file()
+            && prebuilt_dir.join("ggml").join("include").is_dir();
+        let src_dir = if has_headers {
+            debug_log!("预编译目录自带头文件，跳过 llama.cpp 源码获取");
+            prebuilt_dir.clone()
+        } else {
+            ensure_llama_src()
+        };
 
         let mut search_dirs = vec![
             prebuilt_dir.clone(),

@@ -14,6 +14,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["llama", "llm", "ggml", "ffi", "bindings"]
+categories = ["api-bindings", "science"]
 # 声明本 crate 链接的本地库名；任何同时声明 links="rulama" 的 crate 会被 Cargo 拒绝，
 # 防止一个程序里出现两份 ggml/llama 导致重复符号。
 links = "rulama"
@@ -21,11 +24,12 @@ build = "build.rs"
 # 发布到 crates.io 时需要包含的文件（llama.cpp 上游源码体积过大，由 gitignore 排除，
 # 通过 submodule / 自动 clone 提供，见 README）。
 include = [
-    "build.rs",
-    "prebuilt_download.rs",
-    "capi.h",
-    "capi.cpp",
-    "bindings.docsrs.rs",
+    "/README.md",
+    "/build.rs",
+    "/prebuilt_download.rs",
+    "/capi.h",
+    "/capi.cpp",
+    "/bindings.docsrs.rs",
     "/src",
     "/examples",
 ]

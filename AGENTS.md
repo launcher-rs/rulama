@@ -84,7 +84,9 @@ AI 代理**不得擅自**执行以下“对外发布”类操作，除非用户�
 
 0. **切换工作树（先做）**：submodule 是 detached HEAD，正确做法：
    `git -C rulama-sys/llama.cpp fetch origin && git -C rulama-sys/llama.cpp reset --hard origin/main`；
-   随后核对 `git -C rulama-sys/llama.cpp log -1` 与父仓库 `git ls-tree HEAD rulama-sys/llama.cpp` 一致。
+   随后核对 `git -C rulama-sys/llama.cpp log -1` 与父仓库 `git ls-tree HEAD rulama-sys/llama.cpp` 一致；
+   并把新 commit SHA 同步写入 `rulama-sys/build.rs` 的 `LLAMA_CPP_COMMIT`（registry/预编译场景
+   按它精确检出，与 submodule HEAD 不一致会导致源码兜底拉错版本）。
 1. **定位 diff**：`git -C rulama-sys/llama.cpp diff <旧commit>..HEAD --stat -- include/llama.h`，
    先看公共头改动面。
 2. **C ABI 边界**：diff `include/llama.h`：
@@ -106,7 +108,7 @@ AI 代理**不得擅自**执行以下“对外发布”类操作，除非用户�
 
 - 初始骨架：workspace 结构、C ABI、构建脚本、预编译下载、高层封装与示例均已建立；
   尚未做端到端生成验证（需要本地 GGUF 权重）。
-- crate 版本 **0.1.0**（未发布）。
+- crate 版本 **0.1.0**（未发布 / 准备发布首版，发布后由 `v0.1.0` Release 提供预编译资产）。
 - 上游 submodule 初始 commit 见 `git ls-tree HEAD rulama-sys/llama.cpp`。
 
 ## 常用命令速查

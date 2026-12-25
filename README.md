@@ -38,7 +38,28 @@ git submodule update --init --recursive
 ```
 
 `build.rs` 在源码缺失时会尝试自动执行 `git submodule update --init --recursive`；
-不在 git 仓库内（如 crates.io 包）时回落到 `git clone --depth 1` 到 `OUT_DIR`。
+不在 git 仓库内（如 crates.io 包）时按固定 commit（`build.rs` 的 `LLAMA_CPP_COMMIT`）
+检出到 `OUT_DIR`，保证与发布版本、预编译资产一致。
+
+## 在下游项目中使用
+
+```toml
+[dependencies]
+# 常见组合 1：预编译 CPU（零 C++ 构建，最快）
+rulama = { version = "0.1", features = ["prebuilt"] }
+
+# 常见组合 2：预编译 Vulkan（有 GPU 用 GPU，没有自动回退 CPU）
+rulama = { version = "0.1", features = ["prebuilt", "vulkan"] }
+
+# 需要源码构建 / CUDA / HIP 等暂无预编译资产的后端
+rulama = { version = "0.1", features = ["vulkan"] }
+```
+
+运行时无需任何额外配置：`Model::load` 会自动选择 GPU 或回退 CPU，并按显存
+自动决定卸载层数（详见 [`rulama/README.md`](rulama/README.md)）。
+
+`features` 说明见下方“构建”一节；`prebuilt` 的资产生成方式、环境变量与排障见
+“预编译静态库”。
 
 ## 快速上手
 
@@ -127,22 +148,66 @@ $env:GGML_CUDA_ARCHITECTURES = "89"; cargo build --features cuda   # 透传 GGML
 rulama-prebuilt-{os}-{target}-{backend}[-{crt}]-static-{llama_commit}.tar.gz
 ```
 
-- `backend`：`cpu` / `vulkan` / `metal`（`cuda` / `hip` 暂无预编译资产）；
-- `crt`：仅 Windows，`md`（动态 CRT，默认）/ `mt`（`crt-static`）；
-- `llama_commit`：本地 `llama.cpp` submodule 完整 SHA 前 12 位，精确寻址；
-- 归档内 `metadata.json` 记录 `llama_commit` / `crate_version` / `target` / `backend` / `msvc_ver`，
-  身份不符时 fail-closed 回落到源码构建。
+当前每个 tag 发布的资产矩阵：
 
-可用环境变量：
+| 资产后缀 | 平台 / 目标 | 对应 features |
+|---|---|---|
+| `linux-x86_64-unknown-linux-gnu-cpu` | Linux x64 | `prebuilt` |
+| `linux-x86_64-unknown-linux-gnu-vulkan` | Linux x64 | `prebuilt,vulkan` |
+| `linux-aarch64-unknown-linux-gnu-cpu` | Linux arm64 | `prebuilt` |
+| `windows-x86_64-pc-windows-msvc-cpu-md` | Windows x64 | `prebuilt` |
+| `windows-x86_64-pc-windows-msvc-vulkan-md` | Windows x64 | `prebuilt,vulkan` |
+| `macos-aarch64-apple-darwin-metal` | macOS arm64 | `prebuilt`（Metal 默认开启） |
+
+要点：
+
+- `backend`：`cpu` / `vulkan` / `metal`（`cuda` / `hip` 暂无预编译资产，走源码构建）；
+- `crt`：仅 Windows，目前只发布 `md`（动态 CRT，默认）；`crt-static`（`mt`）缺资产 → 回落源码构建；
+- `llama_commit`：本地 `llama.cpp` submodule 完整 SHA 前 12 位（git 检出场景精确寻址）；
+- 归档内容：`lib/`（`llama` / `ggml` 等静态库）、`include/` 与 `ggml/include/`（头文件）、
+  `metadata.json`（`llama_commit` / `crate_version` / `target` / `backend` / 可选 `msvc_ver`）。
+  因为头文件随归档提供，使用预编译时**不需要**本地存在 `llama.cpp` 源码；
+- 身份校验（fail-closed）：git 检出场景比对 `llama_commit`；crates.io 场景比对
+  `crate_version`；Windows 另校验归档 `msvc_ver` 不高于本地 MSVC。任一不符、资产不存在、
+  下载失败或解压后缺库，都会打印 `cargo:warning=...` 并自动回落源码构建；
+- 缓存位置：`target/rulama-prebuilt-cache/<tag>/<asset名>/`，命中且校验通过时直接复用。
+
+#### 手动下载 / 离线使用
+
+1. 打开对应 tag 的 GitHub Release，下载匹配的 `.tar.gz` 并解压到任意目录
+   （目录内应有 `lib/`、`metadata.json`，新版归档还含 `include/` 与 `ggml/include/`）；
+2. 设置环境变量后构建：
+
+```powershell
+$env:RULAMA_PREBUILT_DIR = "D:\prebuilt\rulama-prebuilt-windows-x86_64-pc-windows-msvc-vulkan-md-static-xxxx"
+cargo build
+```
+
+`RULAMA_PREBUILT_DIR` 优先级最高：设置后跳过下载与 CMake，直接链接该目录里的静态库。
+归档内缺少头文件（旧资产）时仍会获取 llama.cpp 源码来编译 C shim。
+
+#### 可用环境变量
 
 | 变量 | 作用 |
 |---|---|
 | `RULAMA_PREBUILT_DIR` | 显式本地预编译目录，优先级最高（跳过下载与 CMake） |
 | `RULAMA_PREBUILT_OFF` | 真值（`1/true/yes/on`）禁用自动下载，强制源码构建 |
-| `RULAMA_PREBUILT_TAG` | 指定 Release tag，默认 `v{version}` |
-| `RULAMA_PREBUILT_REPO` | 指定 GitHub 仓库，默认 `launcher-rs/rulama` |
+| `RULAMA_PREBUILT_TAG` | 指定 Release tag，默认 `v{version}`（发布前本地测试指向已有 tag） |
+| `RULAMA_PREBUILT_REPO` | 指定 GitHub 仓库，默认 `launcher-rs/rulama`（fork 场景） |
 | `RULAMA_PREBUILT_URL` | 下载地址模板，可含 `{tag}` / `{asset}` 占位符；`file://` 前缀表示本地归档 |
-| `GITHUB_TOKEN` / `GH_TOKEN` | 可选，提高 GitHub API 限流配额 |
+| `RULAMA_PREBUILT_API` | Release 资产清单 API 模板（含 `{repo}` / `{tag}`），自建镜像用 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | 可选，提高 GitHub API 限流配额；不会打印到日志 |
+
+#### 排障
+
+- 想确认到底走了预编译还是源码：看 `cargo build` 输出的 `cargo:warning=...`
+  （或用 `cargo build -vv`）；命中预编译会打印“使用预编译 llama.cpp 静态库”。
+- 预编译下载/校验失败不会让构建失败，只会回落源码构建（需要能获取 `llama.cpp` 源码）。
+- 强制重新下载/源码构建：`cargo clean -p rulama-sys` 或删除 `target/rulama-prebuilt-cache/`，
+  或设置 `RULAMA_PREBUILT_OFF=1`。
+- Windows `crt-static` 目标（`-C target-feature=+crt-static`）不在预编译矩阵内，会回落源码构建。
+- 资产由 `.github/workflows/prebuilt-rulama.yml` 在推送 `v*` tag 时构建上传；
+  也可在 Actions 页面 `workflow_dispatch` 仅验证构建（不创建 Release）。
 
 ## 许可
 
