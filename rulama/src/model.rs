@@ -7,9 +7,13 @@ use std::sync::Once;
 
 use rulama_sys as sys;
 
+use crate::context::Context;
 use crate::error::Error;
 use crate::ffi;
-use crate::types::{ChatMessage, ModelInfo, ModelParams};
+use crate::sampler::Sampler;
+use crate::types::{
+    ChatMessage, ContextParams, GenerationStats, ModelInfo, ModelParams, SamplerParams,
+};
 
 /// 进程内只初始化一次 llama.cpp 后端。
 pub(crate) fn ensure_backend() {
@@ -46,9 +50,11 @@ impl Model {
 
     /// 以指定参数加载模型。
     ///
+    /// 默认参数即自动模式：有 GPU 用 GPU、没有回退 CPU，并按显存自动分层。
+    ///
     /// # Errors
     ///
-    /// 路径非法、模型文件损坏或加载失败时返回 [`Error`]。
+    /// 路径非法、指定设备不存在、模型文件损坏或加载失败时返回 [`Error`]。
     pub fn load_with<P: AsRef<Path>>(path: P, params: ModelParams) -> Result<Self, Error> {
         ensure_backend();
         let path_ref = path.as_ref();
@@ -56,13 +62,102 @@ impl Model {
             .to_str()
             .ok_or_else(|| Error::NonUtf8Path(path_ref.to_path_buf()))?;
         let c_path = ffi::cstring(path_str)?;
-        let sys_params = params.to_sys();
+        let device_index: i32 = if let Some(index) = params.device_index {
+            i32::try_from(index).map_err(|_| Error::Other(format!("设备索引越界: {index}")))?
+        } else if let Some(name) = params.device.as_deref() {
+            let c_name = ffi::cstring(name)?;
+            // SAFETY: c_name 为有效的 NUL 结尾字符串。
+            let idx = unsafe { sys::rulama_device_find(c_name.as_ptr()) };
+            if idx < 0 {
+                return Err(Error::Other(format!("未找到设备: {name}")));
+            }
+            idx
+        } else {
+            -1
+        };
+        let sys_params = params.to_sys(device_index);
         // SAFETY: c_path 为有效的 NUL 结尾字符串；sys_params 为栈上有效结构体。
         let ptr = unsafe { sys::rulama_model_load(c_path.as_ptr(), &sys_params) };
         if ptr.is_null() {
             return Err(Error::NullHandle(ffi::last_error()));
         }
         Ok(Self { ptr })
+    }
+
+    /// 最简生成：用默认自动配置创建上下文与采样器（贪婪采样），返回完整文本。
+    ///
+    /// 不想理解 `Context` / `Sampler` / 层数的话用这个即可；适合一次性调用。
+    /// 需要多轮复用、流式输出或调参时请用 [`Context`] + [`Sampler`]，
+    /// 或 [`complete_stream`](Model::complete_stream)。
+    ///
+    /// # Errors
+    ///
+    /// 分词、创建上下文、采样或解码失败时返回 [`Error`]。
+    pub fn complete(&self, prompt: &str, max_tokens: usize) -> Result<String, Error> {
+        let mut text = String::new();
+        self.complete_stream(prompt, max_tokens, |piece| {
+            text.push_str(piece);
+            true
+        })?;
+        Ok(text)
+    }
+
+    /// 最简生成的流式版本：每凑齐一段完整 UTF-8 文本就调用一次 `on_piece`
+    /// （返回 `false` 可提前停止）。
+    ///
+    /// # Errors
+    ///
+    /// 分词、创建上下文、采样或解码失败时返回 [`Error`]。
+    pub fn complete_stream<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        on_piece: F,
+    ) -> Result<GenerationStats, Error>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let tokens = self.tokenize(prompt, true, true)?;
+        let mut ctx = Context::new(self, ContextParams::default())?;
+        let mut sampler = Sampler::new(self, SamplerParams::default())?;
+        ctx.generate(&tokens, &mut sampler, max_tokens, on_piece)
+    }
+
+    /// 最简对话：套用模型内置聊天模板后生成回答（贪婪采样）。
+    ///
+    /// 模板渲染结果已包含特殊 token，因此分词时不额外添加 BOS/EOS。
+    ///
+    /// # Errors
+    ///
+    /// 无可用聊天模板、分词、创建上下文、采样或解码失败时返回 [`Error`]。
+    pub fn chat(&self, messages: &[ChatMessage<'_>], max_tokens: usize) -> Result<String, Error> {
+        let mut text = String::new();
+        self.chat_stream(messages, max_tokens, |piece| {
+            text.push_str(piece);
+            true
+        })?;
+        Ok(text)
+    }
+
+    /// 最简对话的流式版本。
+    ///
+    /// # Errors
+    ///
+    /// 无可用聊天模板、分词、创建上下文、采样或解码失败时返回 [`Error`]。
+    pub fn chat_stream<F>(
+        &self,
+        messages: &[ChatMessage<'_>],
+        max_tokens: usize,
+        on_piece: F,
+    ) -> Result<GenerationStats, Error>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let prompt = self.apply_chat_template(messages, None, true)?;
+        let tokens = self.tokenize(&prompt, false, true)?;
+        let mut ctx = Context::new(self, ContextParams::default())?;
+        let mut sampler = Sampler::new(self, SamplerParams::default())?;
+        ctx.generate(&tokens, &mut sampler, max_tokens, on_piece)
     }
 
     pub(crate) fn as_ptr(&self) -> *const sys::rulama_model {

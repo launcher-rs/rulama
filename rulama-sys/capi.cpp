@@ -14,9 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "ggml-backend.h"
 #include "llama.h"
 
 namespace {
@@ -77,6 +79,111 @@ std::string json_str(const std::string & s) {
 
 std::string json_cstr(const char * s) {
     return s ? json_str(std::string(s)) : std::string("null");
+}
+
+const char * device_type_name(enum ggml_backend_dev_type t) {
+    switch (t) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU:  return "cpu";
+        case GGML_BACKEND_DEVICE_TYPE_GPU:  return "gpu";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU: return "igpu";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "accel";
+        case GGML_BACKEND_DEVICE_TYPE_META: return "meta";
+        default: return "unknown";
+    }
+}
+
+bool device_is_gpu(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    const enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
+    return t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
+/* 自动模式下选择空闲显存最大的 GPU 设备；没有 GPU 返回 nullptr。 */
+ggml_backend_dev_t pick_best_gpu_device() {
+    ggml_backend_dev_t best = nullptr;
+    size_t best_free = 0;
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!device_is_gpu(dev)) {
+            continue;
+        }
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        if (!best || free_b > best_free) {
+            best = dev;
+            best_free = free_b;
+        }
+    }
+    return best;
+}
+
+/* 读取模型文件大小（字节）；失败返回 0。 */
+uint64_t file_size_bytes(const char * path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return 0;
+    }
+    const std::streamoff size = in.tellg();
+    return size > 0 ? static_cast<uint64_t>(size) : 0;
+}
+
+/*
+ * 按空闲显存估算可卸载的层数，返回 llama_model_params.n_gpu_layers 的取值：
+ *   -1 表示全部层上 GPU；0 表示纯 CPU；正数表示卸载前 N 层。
+ *
+ * 估算方法：用 vocab_only 轻量加载读出 n_layer，按 模型文件大小 / n_layer
+ * 作为单层平均权重（含非层权重，偏保守），预留 15% 显存给 KV/计算缓冲。
+ * 探测失败或驱动不报告显存时返回 -1（交给 llama.cpp 尝试全量卸载）。
+ */
+int32_t estimate_gpu_layers(const char * path,
+                            const llama_model_params & base_mp,
+                            ggml_backend_dev_t gpu_dev,
+                            int32_t requested_gpu_layers) {
+    if (requested_gpu_layers >= 0) {
+        return requested_gpu_layers;
+    }
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(gpu_dev, &free_b, &total_b);
+    if (free_b == 0) {
+        return -1;
+    }
+
+    llama_model_params probe_mp = base_mp;
+    probe_mp.vocab_only = true;
+    probe_mp.n_gpu_layers = 0;
+    probe_mp.devices = nullptr;
+    probe_mp.check_tensors = false;
+    llama_model * probe = llama_model_load_from_file(path, probe_mp);
+    if (!probe) {
+        return -1;
+    }
+    const int32_t n_layer = llama_model_n_layer(probe);
+    llama_model_free(probe);
+    if (n_layer <= 0) {
+        return -1;
+    }
+
+    const uint64_t file_size = file_size_bytes(path);
+    if (file_size == 0) {
+        return -1;
+    }
+    const uint64_t per_layer = std::max<uint64_t>(file_size / static_cast<uint64_t>(n_layer), 1);
+    const uint64_t usable = static_cast<uint64_t>(static_cast<double>(free_b) * 0.85);
+
+    if (usable >= file_size) {
+        return -1; /* 权重能整体放进显存 */
+    }
+    const uint64_t layers = usable / per_layer;
+    if (layers == 0) {
+        return 0;
+    }
+    if (layers >= static_cast<uint64_t>(n_layer)) {
+        return -1;
+    }
+    return static_cast<int32_t>(layers);
 }
 
 } // namespace
@@ -141,6 +248,85 @@ const char * rulama_system_info(void) {
     return llama_print_system_info();
 }
 
+int rulama_devices_json(char ** out_json) {
+    clear_error();
+    if (!out_json) {
+        set_error("rulama_devices_json: out_json 为 NULL");
+        return -1;
+    }
+    *out_json = nullptr;
+    try {
+        llama_backend_init();
+        std::string js = "[";
+        const size_t n = ggml_backend_dev_count();
+        bool first = true;
+        for (size_t i = 0; i < n; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) {
+                continue;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            if (!first) {
+                js += ",";
+            }
+            first = false;
+            js += "{";
+            js += "\"index\":" + std::to_string(static_cast<unsigned long long>(i));
+            js += ",\"name\":" + json_cstr(ggml_backend_dev_name(dev));
+            js += ",\"description\":" + json_cstr(ggml_backend_dev_description(dev));
+            js += ",\"type\":" + json_str(device_type_name(ggml_backend_dev_type(dev)));
+            js += ",\"free_bytes\":" + std::to_string(static_cast<unsigned long long>(free_b));
+            js += ",\"total_bytes\":" + std::to_string(static_cast<unsigned long long>(total_b));
+            js += "}";
+        }
+        js += "]";
+        char * out = dup_cstr(js);
+        if (!out) {
+            set_error("rulama_devices_json: 内存分配失败");
+            return -1;
+        }
+        *out_json = out;
+        return 0;
+    } catch (const std::exception & e) {
+        set_error(std::string("rulama_devices_json 异常：") + e.what());
+        return -1;
+    } catch (...) {
+        set_error("rulama_devices_json 异常：未知错误");
+        return -1;
+    }
+}
+
+int32_t rulama_device_find(const char * name) {
+    clear_error();
+    if (!name) {
+        set_error("rulama_device_find: name 为 NULL");
+        return -1;
+    }
+    try {
+        llama_backend_init();
+        const size_t n = ggml_backend_dev_count();
+        /* 先精确匹配 name，再匹配 description。 */
+        for (size_t i = 0; i < n; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const char * dev_name = dev ? ggml_backend_dev_name(dev) : nullptr;
+            if (dev_name && std::strcmp(dev_name, name) == 0) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const char * desc = dev ? ggml_backend_dev_description(dev) : nullptr;
+            if (desc && std::strcmp(desc, name) == 0) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 模型                                                                */
 /* ------------------------------------------------------------------ */
@@ -165,7 +351,63 @@ rulama_model * rulama_model_load(const char * path, const rulama_model_params * 
             mp.no_alloc = params->no_alloc != 0;
         }
         llama_backend_init();
+
+        /*
+         * 设备选择与自动分层（降低使用复杂度）：
+         *   - device_index >= 0：使用指定设备；CPU 设备则强制纯 CPU；
+         *   - device_index < 0：自动选择空闲显存最大的 GPU，没有 GPU 则回退 CPU；
+         *   - 选中 GPU 且 n_gpu_layers < 0 且 auto_fit 开启：按显存估算层数，
+         *     放得下全量卸载、放不下部分卸载；
+         *   - GPU 加载失败时自动重试一次纯 CPU 加载。
+         */
+        ggml_backend_dev_t gpu_dev = nullptr;
+        const bool vocab_only = mp.vocab_only;
+        const bool auto_fit = !params || params->auto_fit != 0;
+        const int32_t device_index = params ? params->device_index : -1;
+
+        if (!vocab_only) {
+            if (device_index >= 0) {
+                if (static_cast<size_t>(device_index) < ggml_backend_dev_count()) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(static_cast<size_t>(device_index));
+                    if (device_is_gpu(dev)) {
+                        gpu_dev = dev;
+                    } else {
+                        /* 指定了 CPU 等非 GPU 设备：不卸载。 */
+                        mp.n_gpu_layers = 0;
+                    }
+                } else {
+                    set_error("设备索引越界");
+                    return nullptr;
+                }
+            } else if (mp.n_gpu_layers != 0) {
+                gpu_dev = pick_best_gpu_device();
+                if (!gpu_dev) {
+                    /* 当前运行时没有可用 GPU：静默回退 CPU。 */
+                    mp.n_gpu_layers = 0;
+                }
+            }
+        }
+        if (vocab_only) {
+            mp.n_gpu_layers = 0;
+        }
+
+        ggml_backend_dev_t dev_list[2] = {nullptr, nullptr};
+        if (gpu_dev) {
+            dev_list[0] = gpu_dev;
+            mp.devices = dev_list;
+            mp.main_gpu = 0;
+            if (auto_fit && mp.n_gpu_layers < 0) {
+                mp.n_gpu_layers = estimate_gpu_layers(path, mp, gpu_dev, -1);
+            }
+        }
+
         llama_model * m = llama_model_load_from_file(path, mp);
+        if (!m && gpu_dev) {
+            /* GPU 路径失败（常见于驱动问题或显存被占用）：回退纯 CPU 再试一次。 */
+            mp.devices = nullptr;
+            mp.n_gpu_layers = 0;
+            m = llama_model_load_from_file(path, mp);
+        }
         if (!m) {
             set_error(std::string("加载模型失败：") + path);
             return nullptr;

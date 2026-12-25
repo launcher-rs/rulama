@@ -59,10 +59,72 @@ impl LazyMode {
     }
 }
 
-/// 模型加载选项。默认值与 llama.cpp 的 `llama_model_default_params()` 一致。
+/// 计算设备类型（对应 ggml 的 `ggml_backend_dev_type`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    /// CPU。
+    Cpu,
+    /// 独立 GPU（Vulkan / CUDA / Metal 等）。
+    Gpu,
+    /// 集成 GPU。
+    Igpu,
+    /// 加速器（如 BLAS 等）。
+    Accel,
+    /// 元设备（多设备聚合）。
+    Meta,
+    /// 未知类型（上游新增类型时的兜底）。
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for DeviceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Igpu => "igpu",
+            Self::Accel => "accel",
+            Self::Meta => "meta",
+            Self::Unknown => "unknown",
+        };
+        f.write_str(s)
+    }
+}
+
+/// 一个可用计算设备的信息（由 [`crate::devices`] 返回）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceInfo {
+    /// 设备索引（传给 [`ModelParams::with_device_index`]）。
+    pub index: u32,
+    /// 设备名（如 `"Vulkan0"`、`"CPU"`）。
+    pub name: String,
+    /// 设备描述（如 GPU 型号）。
+    pub description: String,
+    /// 设备类型。
+    #[serde(rename = "type")]
+    pub kind: DeviceKind,
+    /// 空闲显存/内存（字节）；不支持查询的设备为 0。
+    pub free_bytes: u64,
+    /// 总显存/内存（字节）；不支持查询的设备为 0。
+    pub total_bytes: u64,
+}
+
+impl DeviceInfo {
+    /// 该设备是否可用于 GPU offload（独立或集成 GPU）。
+    pub fn is_gpu(&self) -> bool {
+        matches!(self.kind, DeviceKind::Gpu | DeviceKind::Igpu)
+    }
+}
+
+/// 模型加载选项。
+///
+/// 默认值即“自动模式”：有可用 GPU（已编译对应后端）就用 GPU，没有则静默
+/// 回退 CPU；模型放得下显存时全量卸载，放不下时按显存自动部分卸载。
 #[derive(Debug, Clone)]
 pub struct ModelParams {
-    /// 卸载到 GPU 的层数：0 = 仅 CPU，-1 = 全部层，正数 = 前 N 层。
+    /// 卸载到 GPU 的层数：`-1` = 自动（配合 `auto_fit` 按显存决定，否则全部层），
+    /// `0` = 仅 CPU，正数 = 前 N 层。
     pub n_gpu_layers: i32,
     /// 主 GPU 编号。
     pub main_gpu: i32,
@@ -80,6 +142,12 @@ pub struct ModelParams {
     pub no_host: bool,
     /// 只加载元数据并模拟内存分配。
     pub no_alloc: bool,
+    /// 目标设备名（如 `"Vulkan0"`、`"CPU"`）；`None` = 自动选择。
+    pub device: Option<String>,
+    /// 目标设备索引（[`DeviceInfo::index`]）；优先级高于 `device`，`None` = 未指定。
+    pub device_index: Option<u32>,
+    /// 当 `n_gpu_layers < 0` 时，是否按空闲显存自动计算卸载层数（默认开启）。
+    pub auto_fit: bool,
 }
 
 impl Default for ModelParams {
@@ -94,20 +162,57 @@ impl Default for ModelParams {
             use_extra_bufts: true,
             no_host: false,
             no_alloc: false,
+            device: None,
+            device_index: None,
+            auto_fit: true,
         }
     }
 }
 
 impl ModelParams {
+    /// 自动模式（等价于 [`ModelParams::default`]）：
+    /// 有 GPU 用 GPU、没有回退 CPU，并按显存自动决定卸载层数。
+    pub fn auto() -> Self {
+        Self::default()
+    }
+
     /// 构造“仅 CPU、全部层留在内存”的常用配置。
     pub fn cpu() -> Self {
         Self {
             n_gpu_layers: 0,
+            device: None,
+            device_index: None,
             ..Self::default()
         }
     }
 
-    pub(crate) fn to_sys(&self) -> sys::rulama_model_params {
+    /// 指定设备名（可传 [`DeviceInfo::name`] 或描述；找不到时加载报错）。
+    pub fn with_device(mut self, name: impl Into<String>) -> Self {
+        self.device = Some(name.into());
+        self.device_index = None;
+        self
+    }
+
+    /// 按设备索引指定设备（即 [`DeviceInfo::index`]）。
+    pub fn with_device_index(mut self, index: u32) -> Self {
+        self.device_index = Some(index);
+        self.device = None;
+        self
+    }
+
+    /// 显式设置卸载层数；`-1` 恢复自动，`0` 强制 CPU，正数为前 N 层。
+    pub fn with_n_gpu_layers(mut self, n_gpu_layers: i32) -> Self {
+        self.n_gpu_layers = n_gpu_layers;
+        self
+    }
+
+    /// 关闭/开启按显存自动分层（仅在 `n_gpu_layers < 0` 时生效）。
+    pub fn with_auto_fit(mut self, auto_fit: bool) -> Self {
+        self.auto_fit = auto_fit;
+        self
+    }
+
+    pub(crate) fn to_sys(&self, device_index: i32) -> sys::rulama_model_params {
         sys::rulama_model_params {
             n_gpu_layers: self.n_gpu_layers,
             main_gpu: self.main_gpu,
@@ -118,6 +223,8 @@ impl ModelParams {
             use_extra_bufts: i32::from(self.use_extra_bufts),
             no_host: i32::from(self.no_host),
             no_alloc: i32::from(self.no_alloc),
+            device_index,
+            auto_fit: i32::from(self.auto_fit),
         }
     }
 }
@@ -381,23 +488,62 @@ pub struct GenerationStats {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn model_params_default_maps_to_sys() {
-        let sys = ModelParams::default().to_sys();
+        let params = ModelParams::default();
+        assert_eq!(params.device, None);
+        assert!(params.auto_fit);
+        let sys = params.to_sys(-1);
         assert_eq!(sys.n_gpu_layers, -1);
         assert_eq!(sys.main_gpu, 0);
         assert_eq!(sys.load_mode, LoadMode::Auto.as_i32());
         assert_eq!(sys.lazy_mode, LazyMode::Auto.as_i32());
         assert_eq!(sys.use_extra_bufts, 1);
         assert_eq!(sys.vocab_only, 0);
+        assert_eq!(sys.device_index, -1);
+        assert_eq!(sys.auto_fit, 1);
     }
 
     #[test]
     fn model_params_cpu_disables_gpu_offload() {
-        assert_eq!(ModelParams::cpu().to_sys().n_gpu_layers, 0);
+        assert_eq!(ModelParams::cpu().to_sys(-1).n_gpu_layers, 0);
+    }
+
+    #[test]
+    fn model_params_builders() {
+        let params = ModelParams::auto()
+            .with_device("Vulkan0")
+            .with_n_gpu_layers(12)
+            .with_auto_fit(false);
+        assert_eq!(params.device.as_deref(), Some("Vulkan0"));
+        assert_eq!(params.device_index, None);
+        assert_eq!(params.n_gpu_layers, 12);
+        assert!(!params.auto_fit);
+
+        let params = ModelParams::auto().with_device_index(2);
+        assert_eq!(params.device_index, Some(2));
+        assert_eq!(params.device, None);
+        let sys = params.to_sys(2);
+        assert_eq!(sys.device_index, 2);
+    }
+
+    #[test]
+    fn device_info_deserializes() {
+        let json = r#"[{"index":0,"name":"Vulkan0","description":"NVIDIA GeForce RTX 4090",
+            "type":"gpu","free_bytes":100,"total_bytes":200},
+            {"index":1,"name":"CPU","description":"CPU","type":"cpu","free_bytes":0,"total_bytes":0}]"#;
+        let devs: Vec<DeviceInfo> = serde_json::from_str(json).unwrap();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].kind, DeviceKind::Gpu);
+        assert!(devs[0].is_gpu());
+        assert_eq!(devs[0].free_bytes, 100);
+        assert_eq!(devs[1].kind, DeviceKind::Cpu);
+        assert!(!devs[1].is_gpu());
+        assert_eq!(devs[1].kind.to_string(), "cpu");
     }
 
     #[test]

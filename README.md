@@ -23,7 +23,7 @@ rulama/
 │   ├── capi.cpp          # C++ shim：把 llama.cpp 的异常转换为 C 错误码
 │   └── llama.cpp/        # ⚠️ git submodule 引入的上游源码（内容不入库）
 ├── rulama/               # 高层安全封装 crate
-│   ├── src/              # Model / Context / Sampler / 生成循环
+│   ├── src/              # Model / Context / Sampler / 生成循环 / 设备枚举与自动分层
 │   └── examples/         # simple_generate / embeddings 示例
 └── .github/workflows/    # CI 与预编译资产构建
 ```
@@ -43,23 +43,30 @@ git submodule update --init --recursive
 ## 快速上手
 
 ```rust
-use rulama::{Context, Model, Sampler, SamplerParams};
+use rulama::Model;
 
 fn main() -> Result<(), rulama::Error> {
+    // 自动：有 GPU 用 GPU、没有回退 CPU；显存放得下全量卸载，放不下自动部分卸载
     let model = Model::load("model.gguf")?;
-    let mut ctx = Context::new(&model, Default::default())?;
-    let mut sampler = Sampler::new(&model, SamplerParams::default())?;
 
-    let prompt = "用一句话介绍 Rust。";
-    let tokens = model.tokenize(prompt, true, true)?;
-
-    ctx.generate(&tokens, &mut sampler, 128, |piece| {
-        print!("{piece}");
-        true
-    })?;
+    // 小白一行可用；流式 / 对话模板 / 手动选设备见 rulama/README.md
+    println!("{}", model.complete("用一句话介绍 Rust。", 128)?);
     Ok(())
 }
 ```
+
+需要手动查看/选择设备：
+
+```rust
+use rulama::ModelParams;
+
+for d in rulama::devices()? {
+    println!("{} [{}] {} free={}", d.name, d.kind, d.description, d.free_bytes);
+}
+let _ = rulama::Model::load_with("model.gguf", ModelParams::auto().with_device("Vulkan0"))?;
+```
+
+高级用法（复用 `Context` / `Sampler`、自定义参数与流式循环）见 [`rulama/README.md`](rulama/README.md)。
 
 ## 设计约定（C ABI）
 

@@ -8,6 +8,21 @@
 //!
 //! ## 快速上手
 //!
+//! 最简用法（自动选设备、自动分层、贪婪采样）：
+//!
+//! ```no_run
+//! use rulama::{ChatMessage, Model};
+//!
+//! let model = Model::load("model.gguf")?;
+//! println!("{}", model.complete("用一句话介绍 Rust。", 128)?);
+//!
+//! let answer = model.chat(&[ChatMessage::user("你好")], 128)?;
+//! println!("{answer}");
+//! # Ok::<(), rulama::Error>(())
+//! ```
+//!
+//! 需要复用上下文、流式输出或调参时使用底层组合：
+//!
 //! ```no_run
 //! use rulama::{Context, Model, Sampler, SamplerParams};
 //!
@@ -41,8 +56,8 @@ mod ffi;
 
 mod types;
 pub use types::{
-    ChatMessage, ContextParams, FlashAttn, GenerationStats, LazyMode, LoadMode, ModelInfo,
-    ModelParams, PoolingType, SamplerParams,
+    ChatMessage, ContextParams, DeviceInfo, DeviceKind, FlashAttn, GenerationStats, LazyMode,
+    LoadMode, ModelInfo, ModelParams, PoolingType, SamplerParams,
 };
 
 mod model;
@@ -68,6 +83,25 @@ pub fn backend_free() {
     unsafe { rulama_sys::rulama_backend_free() };
 }
 
+/// 列出当前可用的计算设备（CPU 与已编译后端发现的 GPU）。
+///
+/// 返回顺序与 [`DeviceInfo::index`] 一致；设备名可传给
+/// [`ModelParams::with_device`] 指定推理设备。
+///
+/// # Errors
+///
+/// 设备枚举失败或返回的 JSON 无法解析时返回 [`Error`]。
+pub fn devices() -> Result<Vec<DeviceInfo>, Error> {
+    model::ensure_backend();
+    let mut out: *mut std::os::raw::c_char = std::ptr::null_mut();
+    // SAFETY: out 为栈上有效指针；C ABI 成功时写入 malloc 分配的字符串。
+    let rc = unsafe { rulama_sys::rulama_devices_json(&mut out) };
+    ffi::check_rc(rc)?;
+    // SAFETY: 成功路径下 out 由 C 侧分配，需用 rulama_free_string 释放。
+    let json = unsafe { ffi::take_string(out)? };
+    Ok(serde_json::from_str(&json)?)
+}
+
 /// llama.cpp 的构建 / 后端系统信息（如启用的指令集与设备）。
 pub fn system_info() -> String {
     // SAFETY: 返回 llama.cpp 内部的借用字符串（可能为 NULL）。
@@ -79,4 +113,22 @@ pub fn system_info() -> String {
     unsafe { std::ffi::CStr::from_ptr(p) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_lists_at_least_cpu() {
+        let devs = devices().expect("设备枚举失败");
+        assert!(
+            devs.iter().any(|d| d.kind == DeviceKind::Cpu),
+            "设备列表应至少包含 CPU: {devs:?}"
+        );
+        for (i, d) in devs.iter().enumerate() {
+            assert_eq!(d.index as usize, i);
+        }
+    }
 }

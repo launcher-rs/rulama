@@ -36,6 +36,13 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn rulama_system_info() -> *const ::std::os::raw::c_char;
 }
+unsafe extern "C" {
+    pub fn rulama_devices_json(out_json: *mut *mut ::std::os::raw::c_char)
+    -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn rulama_device_find(name: *const ::std::os::raw::c_char) -> i32;
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct rulama_model_params {
@@ -48,10 +55,12 @@ pub struct rulama_model_params {
     pub use_extra_bufts: i32,
     pub no_host: i32,
     pub no_alloc: i32,
+    pub device_index: i32,
+    pub auto_fit: i32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of rulama_model_params"][::std::mem::size_of::<rulama_model_params>() - 36usize];
+    ["Size of rulama_model_params"][::std::mem::size_of::<rulama_model_params>() - 44usize];
     ["Alignment of rulama_model_params"][::std::mem::align_of::<rulama_model_params>() - 4usize];
     ["Offset of field: rulama_model_params::n_gpu_layers"]
         [::std::mem::offset_of!(rulama_model_params, n_gpu_layers) - 0usize];
@@ -71,6 +80,10 @@ const _: () = {
         [::std::mem::offset_of!(rulama_model_params, no_host) - 28usize];
     ["Offset of field: rulama_model_params::no_alloc"]
         [::std::mem::offset_of!(rulama_model_params, no_alloc) - 32usize];
+    ["Offset of field: rulama_model_params::device_index"]
+        [::std::mem::offset_of!(rulama_model_params, device_index) - 36usize];
+    ["Offset of field: rulama_model_params::auto_fit"]
+        [::std::mem::offset_of!(rulama_model_params, auto_fit) - 40usize];
 };
 unsafe extern "C" {
     pub fn rulama_model_load(

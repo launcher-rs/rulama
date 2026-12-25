@@ -8,15 +8,62 @@
 
 ## 快速上手
 
+### 最简用法（推荐先用这个）
+
+```rust
+use rulama::{ChatMessage, Model};
+
+fn main() -> Result<(), rulama::Error> {
+    // 自动：有 GPU（已编译 Vulkan/Metal 等后端）就用 GPU，没有回退 CPU；
+    // 模型放得下显存就全量卸载，放不下按空闲显存自动部分卸载。
+    let model = Model::load("model.gguf")?;
+
+    // 一次性生成（贪婪采样）
+    println!("{}", model.complete("用一句话介绍 Rust。", 128)?);
+
+    // 对话（自动套用模型内置聊天模板）
+    let answer = model.chat(
+        &[
+            ChatMessage::system("你是一个简洁的中文助手。"),
+            ChatMessage::user("用一句话介绍 Rust。"),
+        ],
+        128,
+    )?;
+    println!("{answer}");
+    Ok(())
+}
+```
+
+流式版本用 `complete_stream` / `chat_stream`（回调返回 `false` 可提前停止）。
+需要复用上下文或调参时再用下面的底层组合。
+
+### 选择设备 / 查看显存
+
+```rust
+use rulama::{Model, ModelParams};
+
+// 列出所有可用设备（CPU 与已编译后端发现的 GPU）
+for d in rulama::devices()? {
+    println!("{} [{}] {} free={} / total={}", d.name, d.kind, d.description, d.free_bytes, d.total_bytes);
+}
+
+// 按名字（或 with_device_index）指定设备；卸载层数仍然自动
+let model = Model::load_with("model.gguf", ModelParams::auto().with_device("Vulkan0"))?;
+
+// 只跑 CPU；或显式指定层数、关闭自动分层
+let _ = Model::load_with("model.gguf", ModelParams::cpu())?;
+let _ = Model::load_with("model.gguf", ModelParams::auto().with_n_gpu_layers(12).with_auto_fit(false))?;
+```
+
+### 高级用法（复用上下文与采样器）
+
 ```rust
 use rulama::{ChatMessage, Context, ContextParams, Model, Sampler, SamplerParams};
 
 fn main() -> Result<(), rulama::Error> {
-    // 1. 加载模型（默认参数：能卸载的层全部卸载到 GPU；纯 CPU 可用 ModelParams::cpu()）
     let model = Model::load("model.gguf")?;
     println!("{} | n_ctx_train={}", model.info()?.desc, model.n_ctx_train());
 
-    // 2. 应用聊天模板并分词
     let messages = [
         ChatMessage::system("你是一个简洁的中文助手。"),
         ChatMessage::user("用一句话介绍 Rust。"),
@@ -24,7 +71,6 @@ fn main() -> Result<(), rulama::Error> {
     let prompt = model.apply_chat_template(&messages, None, true)?;
     let tokens = model.tokenize(&prompt, true, true)?;
 
-    // 3. 创建上下文与采样器，开始生成
     let mut ctx = Context::new(&model, ContextParams::default())?;
     let mut sampler = Sampler::new(&model, SamplerParams::greedy())?;
     let stats = ctx.generate(&tokens, &mut sampler, 128, |piece| {
@@ -40,12 +86,13 @@ fn main() -> Result<(), rulama::Error> {
 
 | 类型 | 说明 |
 |---|---|
-| [`Model`] | 已加载的模型：`info()` / `tokenize()` / `detokenize()` / `token_to_piece()` / `token_to_bytes()` / `apply_chat_template()` / 词表特殊 token 查询 |
+| [`Model`] | 已加载的模型：`complete()` / `chat()` / `complete_stream()` / `chat_stream()`（最简）/ `info()` / `tokenize()` / `detokenize()` / `token_to_piece()` / `token_to_bytes()` / `apply_chat_template()` / 词表特殊 token 查询 |
 | [`Context<'m>`] | 推理上下文（借用 `Model`）：`decode()` / `logits()` / `embed()` / `generate()` / `clear()` |
 | [`Sampler`] | 采样链：`SamplerParams`（temperature / top-k / top-p / min-p / repeat penalty / seed） |
 | [`StreamDetokenizer`] | 流式反分词：缓冲跨 token 的多字节 UTF-8 字节，只产出完整文本 |
+| [`DeviceInfo`] / [`DeviceKind`] | [`devices()`] 枚举可用设备（名字、类型、空闲/总显存），供 `with_device` 选择 |
 | [`ContextParams`] | 上下文选项：`n_ctx` / `n_batch` / `n_threads` / `flash_attn` / `embeddings` / `pooling_type` … |
-| [`ModelParams`] | 模型加载选项：`n_gpu_layers` / `load_mode`（mmap/mlock）/ `lazy_mode` … |
+| [`ModelParams`] | 模型加载选项：默认自动（设备选择 + 按显存分层 `auto_fit`）；另有 `device` / `n_gpu_layers` / `load_mode` / `lazy_mode` … |
 
 ## 生成流程说明
 

@@ -57,6 +57,15 @@ void rulama_backend_free(void);
 /* 借用指针：llama.cpp 的构建/后端系统信息（如 "AVX2 = 1 | ..."）；可能为 NULL。 */
 const char * rulama_system_info(void);
 
+/* 列出所有已注册的计算设备（JSON 数组，含 CPU 与各 GPU）。
+   每个元素：{"index","name","description","type","free_bytes","total_bytes"}，
+   type 取值 "cpu" / "gpu" / "igpu" / "accel" / "meta"。
+   成功时 *out_json 用 rulama_free_string 释放。 */
+int rulama_devices_json(char ** out_json);
+
+/* 按设备名查找索引：先精确匹配 name，再匹配 description；未找到返回 -1。 */
+int32_t rulama_device_find(const char * name);
+
 /* ------------------------------------------------------------------ */
 /* 模型（Model）                                                       */
 /* ------------------------------------------------------------------ */
@@ -72,6 +81,8 @@ typedef struct rulama_model_params {
     int32_t use_extra_bufts; /* 非 0：允许额外 buffer 类型（权重重排） */
     int32_t no_host;         /* 非 0：绕过 host buffer */
     int32_t no_alloc;        /* 非 0：只加载元数据并模拟内存分配 */
+    int32_t device_index;    /* 目标设备索引（rulama_devices_json 的 index）；-1=自动（有 GPU 用 GPU，否则 CPU） */
+    int32_t auto_fit;        /* 非 0 且 n_gpu_layers < 0：按空闲显存自动决定卸载层数，放不下时部分卸载 */
 } rulama_model_params;
 
 /* 加载模型。path 必填；params 可传 NULL 表示使用 llama.cpp 默认参数。
