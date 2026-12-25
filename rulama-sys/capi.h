@@ -54,6 +54,20 @@ void rulama_backend_init(void);
 /* 释放后端资源（进程退出前可选调用；调用后不应再使用任何句柄）。 */
 void rulama_backend_free(void);
 
+/* 日志级别（数值越大越严重，与 ggml_log_level 对齐）。 */
+typedef enum rulama_log_level {
+    RULAMA_LOG_LEVEL_NONE  = 0, /* 关闭全部日志 */
+    RULAMA_LOG_LEVEL_DEBUG = 1,
+    RULAMA_LOG_LEVEL_INFO  = 2,
+    RULAMA_LOG_LEVEL_WARN  = 3,
+    RULAMA_LOG_LEVEL_ERROR = 4
+} rulama_log_level;
+
+/* 设置 llama.cpp / ggml 全局日志最低输出级别：低于 level 的日志被丢弃。
+   RULAMA_LOG_LEVEL_NONE(0) 关闭全部日志；默认保持上游行为（通常 INFO）。
+   全局生效、线程安全。level 超出 0..4 返回非 0 并设置错误信息。 */
+int rulama_log_set(int32_t level);
+
 /* 借用指针：llama.cpp 的构建/后端系统信息（如 "AVX2 = 1 | ..."）；可能为 NULL。 */
 const char * rulama_system_info(void);
 

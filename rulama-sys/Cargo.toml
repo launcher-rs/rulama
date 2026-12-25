@@ -12,6 +12,7 @@ name = "rulama-sys"
 description = "llama.cpp（ggml 大语言模型推理引擎）的底层绑定"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -25,6 +26,7 @@ build = "build.rs"
 # 通过 submodule / 自动 clone 提供，见 README）。
 include = [
     "/README.md",
+    "/LICENSE",
     "/build.rs",
     "/prebuilt_download.rs",
     "/capi.h",
@@ -39,10 +41,11 @@ bindgen.workspace = true # 从 capi.h 生成 Rust FFI 绑定
 cmake.workspace = true   # 用 CMake 构建 llama / ggml 静态库
 cc.workspace = true      # 编译 capi.cpp 并把 C 链接系统库交给它处理
 glob.workspace = true    # 收集 OUT_DIR 下的静态库文件
-flate2 = "1.0"           # prebuilt 归档解压（gzip）
-tar = "0.4"              # prebuilt 归档解压（tar）
-ureq = { version = "2.12", default-features = false, features = ["tls"] } # prebuilt 下载
-serde_json = "1"         # prebuilt 归档 metadata.json 解析
+# 以下仅 prebuilt feature 使用（optional，由 prebuilt feature 启用，避免源码构建时多余依赖/告警）
+flate2 = { version = "1.0", optional = true } # prebuilt 归档解压（gzip）
+tar = { version = "0.4", optional = true }    # prebuilt 归档解压（tar）
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true } # prebuilt 下载
+serde_json = { version = "1", optional = true } # prebuilt 归档 metadata.json 解析
 
 # ------------------------------------------------------------------------
 # 计算后端 / 构建方式 feature。
@@ -53,7 +56,7 @@ default = []
 # 预编译归档（tag 默认 v{CARGO_PKG_VERSION}，可用 RULAMA_PREBUILT_TAG/REPO/URL
 # 覆盖），解压缓存到 target/rulama-prebuilt-cache/；找不到/下载失败/身份不符
 # 时回落到本地源码构建。配合 RULAMA_PREBUILT_DIR 则始终使用本地目录。
-prebuilt = []
+prebuilt = ["dep:flate2", "dep:tar", "dep:ureq", "dep:serde_json"]
 # NVIDIA CUDA 后端（与 hip 互斥，build.rs 已硬校验）。
 cuda = []
 # AMD ROCm/HIP 后端。

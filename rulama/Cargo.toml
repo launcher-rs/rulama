@@ -13,6 +13,7 @@ name = "rulama"
 description = "llama.cpp（ggml 大语言模型推理引擎）的高层安全 Rust 封装"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords = ["llama", "llm", "ggml", "inference", "ai"]

@@ -33,6 +33,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn rulama_backend_free();
 }
+pub const rulama_log_level_RULAMA_LOG_LEVEL_NONE: rulama_log_level = 0;
+pub const rulama_log_level_RULAMA_LOG_LEVEL_DEBUG: rulama_log_level = 1;
+pub const rulama_log_level_RULAMA_LOG_LEVEL_INFO: rulama_log_level = 2;
+pub const rulama_log_level_RULAMA_LOG_LEVEL_WARN: rulama_log_level = 3;
+pub const rulama_log_level_RULAMA_LOG_LEVEL_ERROR: rulama_log_level = 4;
+pub type rulama_log_level = ::std::os::raw::c_int;
+unsafe extern "C" {
+    pub fn rulama_log_set(level: i32) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn rulama_system_info() -> *const ::std::os::raw::c_char;
 }

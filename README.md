@@ -1,6 +1,12 @@
 # rulama
 
-[![license](https://img.shields.io/crates/l/rulama.svg)](#许可)
+[![crates.io](https://img.shields.io/crates/v/rulama.svg?label=rulama)](https://crates.io/crates/rulama)
+[![crates.io](https://img.shields.io/crates/v/rulama-sys.svg?label=rulama-sys)](https://crates.io/crates/rulama-sys)
+[![docs.rs](https://docs.rs/rulama/badge.svg)](https://docs.rs/rulama)
+[![license](https://img.shields.io/crates/l/rulama.svg)](LICENSE)
+
+当前版本：`rulama` **0.1.1**（[crates.io](https://crates.io/crates/rulama) · [docs.rs](https://docs.rs/rulama)）/
+`rulama-sys` **0.1.1**（[crates.io](https://crates.io/crates/rulama-sys) · [docs.rs](https://docs.rs/rulama-sys)）。
 
 > 用 Rust 封装 [llama.cpp](https://github.com/ggml-org/llama.cpp) —— 基于 ggml 的高性能本地大语言模型推理引擎。
 
@@ -88,6 +94,7 @@ let _ = rulama::Model::load_with("model.gguf", ModelParams::auto().with_device("
 ```
 
 高级用法（复用 `Context` / `Sampler`、自定义参数与流式循环）见 [`rulama/README.md`](rulama/README.md)。
+日志默认 INFO 级别，可用 `rulama::set_log_level(rulama::LogLevel::Warn)` 调整或 `LogLevel::Off` 关闭。
 
 ## 设计约定（C ABI）
 

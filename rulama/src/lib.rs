@@ -57,8 +57,26 @@ mod ffi;
 mod types;
 pub use types::{
     ChatMessage, ContextParams, DeviceInfo, DeviceKind, FlashAttn, GenerationStats, LazyMode,
-    LoadMode, ModelInfo, ModelParams, PoolingType, SamplerParams,
+    LoadMode, LogLevel, ModelInfo, ModelParams, PoolingType, SamplerParams,
 };
+
+/// 设置 llama.cpp / ggml 的全局日志最低输出级别。
+///
+/// 低于该级别的日志会被丢弃（例如 `LogLevel::Warn` 只保留警告与错误）；
+/// `LogLevel::Off` 关闭全部日志。全局生效、线程安全，可在任意时刻调用。
+///
+/// # Examples
+///
+/// ```no_run
+/// use rulama::LogLevel;
+///
+/// rulama::set_log_level(LogLevel::Warn);
+/// ```
+pub fn set_log_level(level: LogLevel) {
+    // SAFETY: `level` 来自枚举，C ABI 只写入原子级别并安装日志回调。
+    let rc = unsafe { rulama_sys::rulama_log_set(level.as_i32()) };
+    debug_assert_eq!(rc, 0, "rulama_log_set 失败：{}", ffi::last_error());
+}
 
 mod model;
 pub use model::Model;
@@ -119,6 +137,17 @@ pub fn system_info() -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_level_roundtrip_and_invalid_rejected() {
+        assert_eq!(LogLevel::Off.as_i32(), 0);
+        assert_eq!(LogLevel::Error.as_i32(), 4);
+        set_log_level(LogLevel::Warn);
+        set_log_level(LogLevel::Info);
+        // SAFETY: 仅传入非法级别，C 侧应返回非 0 而不改变回调。
+        let rc = unsafe { rulama_sys::rulama_log_set(99) };
+        assert_ne!(rc, 0, "非法日志级别应被拒绝");
+    }
 
     #[test]
     fn devices_lists_at_least_cpu() {

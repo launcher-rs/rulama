@@ -13,8 +13,9 @@ resolver = "3"
 members = ["rulama-sys", "rulama"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/launcher-rs/rulama"
 
@@ -31,7 +32,7 @@ serde_json = "1"
 thiserror = "2"
 
 # 内部 crate（版本随 workspace.package 统一升版）
-rulama-sys = { version = "0.1.0", path = "rulama-sys" }
+rulama-sys = { version = "0.1.1", path = "rulama-sys" }
 
 # =====================================================================
 # 工作区统一 lint 配置（所有成员 crate 继承）。

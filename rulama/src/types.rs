@@ -59,6 +59,30 @@ impl LazyMode {
     }
 }
 
+/// 日志级别（数值越大越严重，与 ggml_log_level 对齐）。
+///
+/// 传给 [`crate::set_log_level`] 控制 llama.cpp / ggml 的最低输出级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum LogLevel {
+    /// 关闭全部日志。
+    Off = 0,
+    /// 调试信息。
+    Debug = 1,
+    /// 一般信息（默认级别）。
+    Info = 2,
+    /// 警告。
+    Warn = 3,
+    /// 仅错误。
+    Error = 4,
+}
+
+impl LogLevel {
+    pub(crate) fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
 /// 计算设备类型（对应 ggml 的 `ggml_backend_dev_type`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

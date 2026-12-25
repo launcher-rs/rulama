@@ -10,6 +10,7 @@
 #include "capi.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -138,6 +139,35 @@ uint64_t file_size_bytes(const char * path) {
  * 作为单层平均权重（含非层权重，偏保守），预留 15% 显存给 KV/计算缓冲。
  * 探测失败或驱动不报告显存时返回 -1（交给 llama.cpp 尝试全量卸载）。
  */
+/* ---- 日志过滤回调 ---- */
+std::atomic<int> g_log_level{static_cast<int>(GGML_LOG_LEVEL_INFO)};
+std::atomic<bool> g_log_cont{false};
+
+void rulama_log_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (!text) {
+        return;
+    }
+    const int min_level = g_log_level.load(std::memory_order_relaxed);
+    if (min_level <= static_cast<int>(GGML_LOG_LEVEL_NONE)) {
+        return; /* 关闭全部日志 */
+    }
+    if (level == GGML_LOG_LEVEL_CONT) {
+        /* 续行：仅当上一行已输出时才输出，避免残留半行。 */
+        if (g_log_cont.load(std::memory_order_relaxed)) {
+            std::fputs(text, stderr);
+            std::fflush(stderr);
+        }
+        return;
+    }
+    if (static_cast<int>(level) < min_level) {
+        g_log_cont.store(false, std::memory_order_relaxed);
+        return;
+    }
+    g_log_cont.store(true, std::memory_order_relaxed);
+    std::fputs(text, stderr);
+    std::fflush(stderr);
+}
+
 int32_t estimate_gpu_layers(const char * path,
                             const llama_model_params & base_mp,
                             ggml_backend_dev_t gpu_dev,
@@ -242,6 +272,18 @@ void rulama_backend_free(void) {
         llama_backend_free();
     } catch (...) {
     }
+}
+
+int rulama_log_set(int32_t level) {
+    clear_error();
+    if (level < RULAMA_LOG_LEVEL_NONE || level > RULAMA_LOG_LEVEL_ERROR) {
+        set_error("rulama_log_set: 日志级别非法（应为 0..4）");
+        return -1;
+    }
+    g_log_level.store(level, std::memory_order_relaxed);
+    g_log_cont.store(false, std::memory_order_relaxed);
+    llama_log_set(rulama_log_callback, nullptr);
+    return 0;
 }
 
 const char * rulama_system_info(void) {

@@ -1,13 +1,20 @@
 # rulama-sys
 
+[![crates.io](https://img.shields.io/crates/v/rulama-sys.svg)](https://crates.io/crates/rulama-sys)
+[![docs.rs](https://docs.rs/rulama-sys/badge.svg)](https://docs.rs/rulama-sys)
+[![license](https://img.shields.io/crates/l/rulama-sys.svg)](LICENSE)
+
 [llama.cpp](https://github.com/ggml-org/llama.cpp)（ggml 大语言模型推理引擎）的底层 FFI 绑定，
 是 [`rulama`](https://crates.io/crates/rulama) 的底层 crate。
+
+当前版本：**0.1.1**（crates.io：[rulama-sys](https://crates.io/crates/rulama-sys) · [docs.rs](https://docs.rs/rulama-sys)）。
 
 - 构建：`build.rs` 用 CMake + Ninja 构建 `llama` / `ggml` 静态库，`cc` 编译 C shim
   （`capi.h` / `capi.cpp`），`bindgen` 生成绑定；
 - 预编译：启用 `prebuilt` feature 时，优先从 GitHub Release 下载匹配平台的预编译静态库，
   免去本地 C++ 工具链与 CMake 构建；失败/不匹配时自动回落源码构建；
-- C ABI 边界固定在 `capi.h`：返回 0 成功 / 非 0 失败，错误信息用 `rulama_last_error()` 获取。
+- C ABI 边界固定在 `capi.h`：返回 0 成功 / 非 0 失败，错误信息用 `rulama_last_error()` 获取；
+- 日志：`rulama_log_set(level)` 设置全局最低日志级别（0 关闭 / 1 DEBUG / 2 INFO / 3 WARN / 4 ERROR）。
 
 ## 使用
 
@@ -74,4 +81,4 @@ docs.rs 使用随包附带的预生成绑定 `bindings.docsrs.rs`（不执行 CM
 
 ## 许可
 
-Apache-2.0；上游 llama.cpp 采用 MIT 许可。
+Apache-2.0，见 [LICENSE](LICENSE)；上游 llama.cpp 采用 MIT 许可。

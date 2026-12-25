@@ -1,10 +1,14 @@
 # rulama
 
-[![license](https://img.shields.io/crates/l/rulama.svg)](../LICENSE)
+[![crates.io](https://img.shields.io/crates/v/rulama.svg)](https://crates.io/crates/rulama)
+[![docs.rs](https://docs.rs/rulama/badge.svg)](https://docs.rs/rulama)
+[![license](https://img.shields.io/crates/l/rulama.svg)](LICENSE)
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的高层、安全 Rust 封装。
-底层 FFI 在 [`rulama-sys`](../rulama-sys/)，本 crate 提供类型安全的
+底层 FFI 在 [`rulama-sys`](https://crates.io/crates/rulama-sys)，本 crate 提供类型安全的
 `Model` / `Context` / `Sampler` API 与生成循环。
+
+当前版本：**0.1.1**（crates.io：[rulama](https://crates.io/crates/rulama) · [docs.rs](https://docs.rs/rulama)）。
 
 ## 快速上手
 
@@ -93,6 +97,7 @@ fn main() -> Result<(), rulama::Error> {
 | [`DeviceInfo`] / [`DeviceKind`] | [`devices()`] 枚举可用设备（名字、类型、空闲/总显存），供 `with_device` 选择 |
 | [`ContextParams`] | 上下文选项：`n_ctx` / `n_batch` / `n_threads` / `flash_attn` / `embeddings` / `pooling_type` … |
 | [`ModelParams`] | 模型加载选项：默认自动（设备选择 + 按显存分层 `auto_fit`）；另有 `device` / `n_gpu_layers` / `load_mode` / `lazy_mode` … |
+| [`LogLevel`] | 日志级别（Off/Debug/Info/Warn/Error），配合 [`set_log_level`] 使用 |
 
 ## 生成流程说明
 
@@ -126,6 +131,21 @@ cargo run -p rulama --example embeddings -- embedding-model.gguf "hello world"
 | `openmp` | OpenMP 并行（`crt-static` 下强制关闭） |
 | `native` | 针对本机 CPU 指令集优化（默认关闭） |
 
+## 日志级别
+
+`rulama::set_log_level` 控制 llama.cpp / ggml 的全局最低日志输出级别（默认保持上游行为，通常为 INFO）：
+
+```rust
+use rulama::LogLevel;
+
+rulama::set_log_level(LogLevel::Warn); // 只输出警告与错误
+rulama::set_log_level(LogLevel::Off);  // 关闭全部日志
+rulama::set_log_level(LogLevel::Info); // 恢复默认
+```
+
+对应 C ABI 为 `rulama_log_set(int32_t level)`（0=关闭、1=DEBUG、2=INFO、3=WARN、4=ERROR），
+全局生效、线程安全，可在任意时刻调用。
+
 ## 错误处理
 
 所有回退路径统一返回 [`Error`]：
@@ -137,4 +157,4 @@ cargo run -p rulama --example embeddings -- embedding-model.gguf "hello world"
 
 ## 许可
 
-Apache-2.0，见 [LICENSE](../LICENSE)。上游 llama.cpp 采用 MIT 许可。
+Apache-2.0，见 [LICENSE](LICENSE)。上游 llama.cpp 采用 MIT 许可。
