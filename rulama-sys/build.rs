@@ -611,7 +611,8 @@ fn emit_metal_links(os: &str, backends: &Backends) {
     if !backends.metal || os == "windows" {
         return;
     }
-    for fw in ["Foundation", "Metal", "CoreFoundation"] {
+    // Accelerate：ggml-cpu 在 Apple 平台使用 vDSP（BLAS/向量运算）符号。
+    for fw in ["Foundation", "Metal", "CoreFoundation", "Accelerate"] {
         println!("cargo:rustc-link-lib=framework={}", fw);
     }
 }
