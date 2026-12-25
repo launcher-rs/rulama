@@ -108,7 +108,7 @@ AI 代理**不得擅自**执行以下“对外发布”类操作，除非用户�
 
 - 初始骨架：workspace 结构、C ABI、构建脚本、预编译下载、高层封装与示例均已建立；
   尚未做端到端生成验证（需要本地 GGUF 权重）。
-- crate 版本 **0.1.0**（未发布 / 准备发布首版，发布后由 `v0.1.0` Release 提供预编译资产）。
+- crate 版本 **0.1.0**（已发布：`rulama-sys` / `rulama` 均已上 crates.io；预编译资产由 `v0.1.0` Release 提供）。
 - 上游 submodule 初始 commit 见 `git ls-tree HEAD rulama-sys/llama.cpp`。
 
 ## 常用命令速查
