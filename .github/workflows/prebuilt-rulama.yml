@@ -165,6 +165,16 @@ jobs:
             cargo build -p rulama-sys --release --target ${{ matrix.target }}
           fi
 
+      - name: Link examples (verify native symbol resolution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build -p rulama --release --target ${{ matrix.target }} --features "${{ matrix.features }}" --examples
+          else
+            cargo build -p rulama --release --target ${{ matrix.target }} --examples
+          fi
+
       - name: Verify requested backend was actually enabled
         if: matrix.backend != 'cpu'
         shell: bash

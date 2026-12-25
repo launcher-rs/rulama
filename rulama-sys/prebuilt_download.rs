@@ -700,6 +700,7 @@ fn is_llama_lib_name(name: &str) -> bool {
             | "ggml-hip"
             | "ggml-metal"
             | "ggml-blas"
+            | "ggml-vulkan-shaderc-combined"
     )
 }
 

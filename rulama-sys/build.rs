@@ -242,17 +242,15 @@ fn crt_static_enabled() -> bool {
 /// 链接顺序：GNU ld 对静态库单遍从左到右解析，被依赖者在前会漏符号；
 /// 因此 `llama` 固定排首位，其余按字母序稳定输出。
 fn extract_static_lib_names(search_dirs: &[PathBuf], os: &str) -> Vec<String> {
-    let ext = match os {
-        "windows" => "*.lib",
-        _ => "*.a",
-    };
+    let ext = if os == "windows" { "lib" } else { "a" };
     let mut names: Vec<String> = Vec::new();
     for dir in search_dirs {
-        let pattern = dir.join("**").join(ext).to_string_lossy().into_owned();
-        for entry in glob(&pattern).expect("构建 lib glob 失败") {
-            let Ok(path) = entry else { continue };
-            // 跳过 CMake 内部产物（编译器探测归档等）。
-            if path.components().any(|c| c.as_os_str() == "CMakeFiles") {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some(ext) {
                 continue;
             }
             let Some(stem) = path.file_stem() else {
@@ -270,12 +268,57 @@ fn extract_static_lib_names(search_dirs: &[PathBuf], os: &str) -> Vec<String> {
             }
         }
     }
-    names.sort();
-    if let Some(i) = names.iter().position(|n| n == "llama") {
-        let llama = names.remove(i);
-        names.insert(0, llama);
-    }
+    // 静态链接顺序（GNU ld 单遍解析）：依赖者在前、被依赖者在后。
+    // 顺序：rulama_capi → llama → ggml → 各后端库（ggml-vulkan 紧跟其 shaderc）
+    // → ggml-cpu → 未知库 → ggml-base。
+    names.sort_by_key(|n| match n.as_str() {
+        "rulama_capi" => 0,
+        "llama" => 1,
+        "ggml" => 2,
+        "ggml-metal" | "ggml-cuda" | "ggml-hip" => 3,
+        "ggml-vulkan" => 4,
+        "ggml-vulkan-shaderc-combined" => 5,
+        "ggml-cpu" => 6,
+        "ggml-base" => 8,
+        _ => 7,
+    });
     names
+}
+
+/// 把 Vulkan 后端依赖的 shaderc 合并归档复制到 `cmake_dir/lib`。
+///
+/// ggml-vulkan 通过 ExternalProject 在 `build/vk-shaderc/` 下单独构建 shaderc，
+/// 其合并归档（`shaderc_combined`）不在 CMAKE_ARCHIVE_OUTPUT_DIRECTORY 管理范围内，
+/// 且其内部子目录还散落着 SPIRV/glslang 等中间归档。统一复制为
+/// `ggml-vulkan-shaderc-combined` 放在 lib 目录，供链接与预编译打包收集。
+fn copy_shaderc_combined(build_dir: &Path, cmake_dir: &Path, profile: &str, os: &str) {
+    let (prefix, ext) = if os == "windows" {
+        ("", "lib")
+    } else {
+        ("lib", "a")
+    };
+    let shaderc_root = build_dir.join("vk-shaderc").join("lib");
+    let candidates = [
+        shaderc_root
+            .join(profile)
+            .join(format!("{prefix}shaderc_combined.{ext}")),
+        shaderc_root.join(format!("{prefix}shaderc_combined.{ext}")),
+    ];
+    let Some(src) = candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+    let dest_dir = cmake_dir.join("lib");
+    if std::fs::create_dir_all(&dest_dir).is_err() {
+        return;
+    }
+    let dest = dest_dir.join(format!("{prefix}ggml-vulkan-shaderc-combined.{ext}"));
+    if std::fs::copy(&src, &dest).is_ok() {
+        debug_log!(
+            "已收集 shaderc 合并归档：{} -> {}",
+            src.display(),
+            dest.display()
+        );
+    }
 }
 
 /// 为发现的每个静态库输出 `cargo:rustc-link-lib=static=` 指令。
@@ -900,13 +943,13 @@ fn main() {
                 || k.eq_ignore_ascii_case("PATH")
         }) {
             let mut value = value.to_os_string();
-            if key.to_string_lossy().eq_ignore_ascii_case("PATH") {
-                if let Some(bin) = &sdk_bin {
-                    let mut combined = bin.as_os_str().to_os_string();
-                    combined.push(";");
-                    combined.push(&value);
-                    value = combined;
-                }
+            if key.to_string_lossy().eq_ignore_ascii_case("PATH")
+                && let Some(bin) = &sdk_bin
+            {
+                let mut combined = bin.as_os_str().to_os_string();
+                combined.push(";");
+                combined.push(&value);
+                value = combined;
             }
             debug_log!(
                 "注入 MSVC 环境变量 {}={}",
@@ -926,6 +969,16 @@ fn main() {
         .build();
 
     println!("cargo:rerun-if-env-changed=RULAMA_LIB_PROFILE");
+
+    if backends.vulkan {
+        // cmake crate 的二进制目录：未重定向时为 OUT_DIR/build，重定向时即 cmake_dir。
+        let binary_dir = if cmake_dir != out_dir {
+            cmake_dir.clone()
+        } else {
+            out_dir.join("build")
+        };
+        copy_shaderc_combined(&binary_dir, &cmake_dir, &profile, &os);
+    }
 
     // cmake crate 会把归档放在 cmake_dir/lib（及 lib64）；多配置生成器下
     // 还会出现 cmake_dir/lib/<Config> 子目录。全部加入链接搜索路径。
