@@ -34,6 +34,29 @@ pub(crate) unsafe fn take_string(ptr: *mut c_char) -> Result<String, Error> {
     Ok(s)
 }
 
+/// 将 shim 返回的 `char*` 按原始字节拷出并立即释放（不做 UTF-8 转换）。
+///
+/// 供字节级流式反分词使用：单个 token 的字节可能只是某个 UTF-8 字符的一部分。
+///
+/// # Safety
+///
+/// `ptr` 必须是由 `rulama_*` 函数返回且尚未释放的 `char*`（长度 `len`），
+/// 且恰调用一次；`ptr` 为 NULL 时不会解引用。
+pub(crate) unsafe fn take_bytes(ptr: *mut c_char, len: usize) -> Vec<u8> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let v = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: 调用方保证 ptr 有效且至少可读 len 个字节。
+        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec()
+    };
+    // SAFETY: 同上，shim 要求返回的 char* 用 rulama_free_string 释放。
+    unsafe { rulama_free_string(ptr) };
+    v
+}
+
 /// 将 `rulama_tokenize` 返回的 token 数组拷贝为 `Vec` 并释放。
 ///
 /// # Safety

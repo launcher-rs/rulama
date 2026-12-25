@@ -40,10 +40,42 @@ const LLAMA_CPP_URL: &str = "https://github.com/ggml-org/llama.cpp.git";
 /// 让 cargo 在 submodule 指针变化时重跑构建脚本。
 ///
 /// llama.cpp 内容不入库，cargo 无法精准跟踪整个目录（对目录用 rerun-if-changed
-/// 会退化为“总是重跑”）。改跟踪父仓库 `.git/modules/<gitlink 路径>/HEAD`：
-/// `git submodule update` / `git -C llama.cpp checkout|pull` 都会改写它，commit
-/// hash 变化即触发 build.rs 重跑。非常规 .git 布局时退化为跟踪 submodule 目录本身。
+/// 会退化为“总是重跑”）。按以下顺序寻找 submodule 的 HEAD 指针文件：
+///
+/// 1. `llama.cpp/.git` 文件（`gitdir: <相对路径>`）→ 真实 git 目录下的 `HEAD`；
+///    这是 git submodule 与 worktree 的标准布局；
+/// 2. `llama.cpp/.git` 目录（独立 clone，非 submodule）→ `.git/HEAD`；
+/// 3. 父仓库 `.git/modules/<crate>/llama.cpp/HEAD`（旧布局兜底）；
+/// 4. 以上都不存在时退化为跟踪 submodule 目录本身。
+///
+/// `git submodule update` / `git -C llama.cpp checkout|pull` 都会改写 HEAD，
+/// commit hash 变化即触发 build.rs 重跑。
 fn emit_submodule_rerun_if_changed() {
+    let src_dir = llama_src_dir();
+    let dot_git = src_dir.join(".git");
+
+    // 1. submodule：.git 是文件，内容为 "gitdir: ../../.git/modules/.../llama.cpp"
+    if dot_git.is_file()
+        && let Ok(text) = std::fs::read_to_string(&dot_git)
+        && let Some(rel) = text.trim().strip_prefix("gitdir:")
+    {
+        let head = src_dir.join(rel.trim()).join("HEAD");
+        if head.is_file() {
+            println!("cargo:rerun-if-changed={}", head.display());
+            return;
+        }
+    }
+
+    // 2. 独立 clone：.git 是目录
+    if dot_git.is_dir() {
+        let head = dot_git.join("HEAD");
+        if head.is_file() {
+            println!("cargo:rerun-if-changed={}", head.display());
+            return;
+        }
+    }
+
+    // 3. 旧布局兜底：父仓库 .git/modules/<crate>/llama.cpp/HEAD
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置");
     let crate_dir = Path::new(&manifest_dir).file_name().unwrap_or_default();
     let head_file = Path::new(&manifest_dir)
@@ -236,6 +268,96 @@ fn resolve_prebuilt_directory() -> Option<PathBuf> {
     }
 }
 
+/// 实际启用的计算后端集合（经工具链探测后确定）。
+///
+/// Cargo feature 只表达“想要哪个后端”，最终是否启用要结合本机工具链探测，
+/// 让 CMake 的 `GGML_*` 开关与 Rust 侧的链接指令来自同一份判断。
+#[derive(Debug, Clone, Copy)]
+struct Backends {
+    cuda: bool,
+    hip: bool,
+    vulkan: bool,
+    metal: bool,
+}
+
+impl Backends {
+    /// 按 feature + 工具链探测决定最终启用的后端。
+    ///
+    /// 可选 GPU 后端（cuda / hip / vulkan）缺少工具链时输出 warning 并降级为
+    /// 不启用该后端，避免 CMake 在 configure 阶段硬失败（仍可构建 CPU 版本）。
+    fn detect(os: &str) -> Self {
+        let cuda = if cfg!(feature = "cuda") {
+            let available = cuda_toolkit_lib_dir(os).is_some();
+            if !available {
+                println!(
+                    "cargo:warning=cuda feature 已启用但未找到 CUDA Toolkit（检查 CUDA_PATH / nvcc），\
+                     将在无 CUDA 后端的情况下继续构建"
+                );
+            }
+            available
+        } else {
+            false
+        };
+
+        let hip = if cfg!(feature = "hip") {
+            let available = hip_lib_dir().is_some();
+            if !available {
+                println!(
+                    "cargo:warning=hip feature 已启用但未找到 ROCm（ROCM_PATH / HIP_PATH / /opt/rocm），\
+                     将在无 HIP 后端的情况下继续构建"
+                );
+            }
+            available
+        } else {
+            false
+        };
+
+        let vulkan = if cfg!(feature = "vulkan") {
+            let available = vulkan_sdk_lib_dir(os).is_some() || vulkan_system_available(os);
+            if !available {
+                println!(
+                    "cargo:warning=vulkan feature 已启用但未找到 Vulkan 工具链（Vulkan SDK / \
+                     libvulkan 头文件 / glslc），将在无 Vulkan 后端的情况下继续构建"
+                );
+            }
+            available
+        } else {
+            false
+        };
+
+        // RULAMA_FORCE_METAL：强制开关，用于非 Apple 平台交叉实验。
+        let force_metal = env::var("RULAMA_FORCE_METAL")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let metal = cfg!(feature = "metal") || (os == "apple") || force_metal;
+
+        let backends = Self {
+            cuda,
+            hip,
+            vulkan,
+            metal,
+        };
+        debug_log!("启用的计算后端: {:?}", backends);
+        backends
+    }
+}
+
+/// 非 Windows 平台用发行版包（libvulkan-dev 等）也能满足 Vulkan 构建：
+/// 检查系统头文件与 `glslc` 着色器编译器。
+fn vulkan_system_available(os: &str) -> bool {
+    if os == "windows" {
+        return false;
+    }
+    let has_header = Path::new("/usr/include/vulkan/vulkan.h").is_file();
+    let has_glslc = env::var("PATH")
+        .map(|path| {
+            env::split_paths(&path)
+                .any(|d| d.join("glslc").is_file() || d.join("glslc.exe").is_file())
+        })
+        .unwrap_or(false);
+    has_header && has_glslc
+}
+
 /// 定位 CUDA Toolkit 的库目录（`lib/x64` 或 `lib64`）。
 fn cuda_toolkit_lib_dir(os: &str) -> Option<PathBuf> {
     let env_root: Option<PathBuf> = env::var("CUDA_PATH")
@@ -279,12 +401,12 @@ fn cuda_toolkit_lib_dir(os: &str) -> Option<PathBuf> {
     lib.is_dir().then_some(lib)
 }
 
-/// CUDA feature 启用时为最终链接补上 CUDA 运行时库。
+/// CUDA 后端启用时为最终链接补上 CUDA 运行时库。
 ///
 /// llama/ggml-cuda 以静态库参与链接，它们在 CMake 里 PRIVATE 声明的 CUDA 依赖
 /// 不会传导到最终可执行文件，因此这里显式输出。
-fn emit_cuda_links(os: &str) {
-    if !cfg!(feature = "cuda") {
+fn emit_cuda_links(os: &str, backends: &Backends) {
+    if !backends.cuda {
         return;
     }
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -294,13 +416,9 @@ fn emit_cuda_links(os: &str) {
             println!("cargo:rerun-if-env-changed={key}");
         }
     }
-    let lib_dir = cuda_toolkit_lib_dir(os).unwrap_or_else(|| {
-        panic!(
-            "cuda feature 已启用但未找到 CUDA Toolkit。请安装 CUDA Toolkit >= 12.0，\
-             并确保 CUDA_PATH 环境变量可用（如 C:\\Program Files\\NVIDIA GPU \
-             Computing Toolkit\\CUDA\\v12.4）"
-        )
-    });
+    let Some(lib_dir) = cuda_toolkit_lib_dir(os) else {
+        return;
+    };
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     for lib in ["cudart", "cublas", "cublasLt", "cuda"] {
         println!("cargo:rustc-link-lib={}", lib);
@@ -331,8 +449,8 @@ fn vulkan_sdk_lib_dir(os: &str) -> Option<PathBuf> {
 }
 
 /// vulkan feature 启用时为最终链接补上 Vulkan loader 库。
-fn emit_vulkan_links(os: &str) {
-    if !cfg!(feature = "vulkan") {
+fn emit_vulkan_links(os: &str, backends: &Backends) {
+    if !backends.vulkan {
         return;
     }
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
@@ -344,22 +462,12 @@ fn emit_vulkan_links(os: &str) {
     if let Some(lib_dir) = vulkan_sdk_lib_dir(os) {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
         debug_log!("Vulkan loader 库目录: {}", lib_dir.display());
-    } else {
-        println!(
-            "cargo:warning=vulkan feature 已启用但未找到 Vulkan SDK。请安装 LunarG Vulkan SDK，\
-             或设置 VULKAN_SDK 环境变量，否则最终链接会因缺 vk* 符号失败（LNK2019）"
-        );
     }
     println!("cargo:rustc-link-lib={}", lib_name);
 }
 
-/// hip feature 启用时为最终链接补上 ROCm 运行时库。
-fn emit_hip_links() {
-    if !cfg!(feature = "hip") {
-        return;
-    }
-    println!("cargo:rerun-if-env-changed=ROCM_PATH");
-    println!("cargo:rerun-if-env-changed=HIP_PATH");
+/// 定位 ROCm/HIP 的库目录（`<root>/lib`）。
+fn hip_lib_dir() -> Option<PathBuf> {
     let root = env::var("ROCM_PATH")
         .map(PathBuf::from)
         .or_else(|_| env::var("HIP_PATH").map(PathBuf::from))
@@ -367,32 +475,31 @@ fn emit_hip_links() {
         .or_else(|| {
             let p = PathBuf::from("/opt/rocm");
             p.is_dir().then_some(p)
-        });
-    let lib_dir = root.map(|r| r.join("lib"));
-    match lib_dir.filter(|d| d.is_dir()) {
-        Some(dir) => {
-            println!("cargo:rustc-link-search=native={}", dir.display());
-            for lib in ["amdhip64", "rocblas", "hipblas"] {
-                println!("cargo:rustc-link-lib={}", lib);
-            }
-            debug_log!("HIP 链接库目录: {}", dir.display());
-        }
-        None => {
-            println!(
-                "cargo:warning=hip feature 已启用但未找到 ROCm（ROCM_PATH/HIP_PATH//opt/rocm），\
-                 未补 amdhip64/rocblas/hipblas 链接，最终链接可能缺符号"
-            );
-        }
+        })?;
+    let lib = root.join("lib");
+    lib.is_dir().then_some(lib)
+}
+
+/// hip feature 启用时为最终链接补上 ROCm 运行时库。
+fn emit_hip_links(backends: &Backends) {
+    if !backends.hip {
+        return;
     }
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    let Some(dir) = hip_lib_dir() else {
+        return;
+    };
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    for lib in ["amdhip64", "rocblas", "hipblas"] {
+        println!("cargo:rustc-link-lib={}", lib);
+    }
+    debug_log!("HIP 链接库目录: {}", dir.display());
 }
 
 /// metal feature（或 Apple 平台）启用时为最终链接补上系统框架。
-fn emit_metal_links(os: &str) {
-    let force_metal = env::var("RULAMA_FORCE_METAL")
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    let metal_on = cfg!(feature = "metal") || os == "apple" || force_metal;
-    if !metal_on || os == "windows" {
+fn emit_metal_links(os: &str, backends: &Backends) {
+    if !backends.metal || os == "windows" {
         return;
     }
     for fw in ["Foundation", "Metal", "CoreFoundation"] {
@@ -401,7 +508,7 @@ fn emit_metal_links(os: &str) {
 }
 
 /// 输出平台相关的系统库链接指令（CMake 路径与预编译路径共用）。
-fn emit_platform_links(os: &str) {
+fn emit_platform_links(os: &str, backends: &Backends) {
     if os == "windows" {
         // ggml-cpu 在 Windows 上可能用到系统 DLL 的导入库；补齐以防 LNK2019。
         println!("cargo:rustc-link-lib=advapi32");
@@ -416,10 +523,10 @@ fn emit_platform_links(os: &str) {
         }
     }
 
-    emit_cuda_links(os);
-    emit_hip_links();
-    emit_vulkan_links(os);
-    emit_metal_links(os);
+    emit_cuda_links(os, backends);
+    emit_hip_links(backends);
+    emit_vulkan_links(os, backends);
+    emit_metal_links(os, backends);
 }
 
 /// 编译 C shim（capi.cpp）为独立静态库 `rulama_capi`。
@@ -530,6 +637,8 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let os = target_os();
     let crt_static = crt_static_enabled();
+    // 后端集合按 feature + 工具链探测统一决定（CMake 与链接指令共用）。
+    let backends = Backends::detect(&os);
 
     // ------------------------------------------------------------------
     // 可选预编译旁路：设置 RULAMA_PREBUILT_DIR 或启用 prebuilt feature 后
@@ -565,7 +674,7 @@ fn main() {
         link_static_libs(&lib_names);
         debug_log!("prebuilt 静态库: {:?}", lib_names);
 
-        emit_platform_links(&os);
+        emit_platform_links(&os, &backends);
         compile_capi_shim(&manifest_dir, &src_dir, &os);
         generate_bindings(&manifest_dir, &out_dir, &os);
         return;
@@ -605,16 +714,25 @@ fn main() {
         config.out_dir(&cmake_dir);
     }
 
-    // 透传 GGML_*/LLAMA_*/CMAKE_* 环境变量，方便下游用户按需微调，而无需修改
-    // 本脚本。必须先于下方显式 define：cmake 命令行后出现的 -D 覆盖先出现的。
+    // 透传 LLAMA_*/CMAKE_* 与非后端开关类的 GGML_* 环境变量（如
+    // GGML_CUDA_ARCHITECTURES），方便下游按需微调。由 Cargo feature 控制的后端
+    // 开关一律忽略：Rust 侧链接指令与 feature 绑定，环境变量绕过 feature 会
+    // 造成 CMake 配置与链接不一致。必须先于下方显式 define：后出现的 -D 覆盖
+    // 先出现的。
+    const FEATURE_MANAGED_GGML: [&str; 6] = [
+        "GGML_CUDA",
+        "GGML_HIP",
+        "GGML_VULKAN",
+        "GGML_METAL",
+        "GGML_OPENMP",
+        "GGML_NATIVE",
+    ];
     for (key, value) in env::vars() {
+        if key.starts_with("GGML_") && FEATURE_MANAGED_GGML.contains(&key.as_str()) {
+            println!("cargo:warning=忽略环境变量 {key}（该后端开关由 Cargo feature 控制）");
+            continue;
+        }
         if key.starts_with("GGML_") || key.starts_with("LLAMA_") || key.starts_with("CMAKE_") {
-            if key == "GGML_OPENMP" {
-                println!(
-                    "cargo:warning=忽略环境透传 {key}（由 `openmp` feature 与 crt-static 逻辑统一控制）"
-                );
-                continue;
-            }
             println!("cargo:rerun-if-env-changed={key}");
             config.define(&key, &value);
         }
@@ -652,26 +770,11 @@ fn main() {
     config.define("LLAMA_BUILD_MTMD", "OFF");
     config.define("LLAMA_OPENSSL", "OFF");
 
-    // 后端选项由 Cargo feature 映射（与工作区 feature 划分保持一致）。
-    config.define(
-        "GGML_CUDA",
-        if cfg!(feature = "cuda") { "ON" } else { "OFF" },
-    );
-    config.define("GGML_HIP", if cfg!(feature = "hip") { "ON" } else { "OFF" });
-    config.define(
-        "GGML_VULKAN",
-        if cfg!(feature = "vulkan") {
-            "ON"
-        } else {
-            "OFF"
-        },
-    );
-    // RULAMA_FORCE_METAL：强制开关，用于非 Apple 平台交叉实验。
-    let force_metal = env::var("RULAMA_FORCE_METAL")
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    let metal_on = cfg!(feature = "metal") || (os == "apple") || force_metal;
-    config.define("GGML_METAL", if metal_on { "ON" } else { "OFF" });
+    // 后端选项由 Cargo feature 映射（缺工具链时已在 Backends::detect 中降级）。
+    config.define("GGML_CUDA", if backends.cuda { "ON" } else { "OFF" });
+    config.define("GGML_HIP", if backends.hip { "ON" } else { "OFF" });
+    config.define("GGML_VULKAN", if backends.vulkan { "ON" } else { "OFF" });
+    config.define("GGML_METAL", if backends.metal { "ON" } else { "OFF" });
     // OpenMP：MSVC 的 OpenMP 运行时只有 DLL 版（vcomp140，无静态库），因此
     // crt-static（静态 CRT）下必须彻底关闭。
     let openmp_on = cfg!(feature = "openmp") && !(crt_static && os == "windows");
@@ -766,7 +869,7 @@ fn main() {
     link_static_libs(&lib_names);
     debug_log!("发现的静态库: {:?}", lib_names);
 
-    emit_platform_links(&os);
+    emit_platform_links(&os, &backends);
 
     // 2. 用 cc crate 编译 C shim（capi.cpp），以独立静态库形式提供 C ABI 符号。
     compile_capi_shim(&manifest_dir, &src_dir, &os);

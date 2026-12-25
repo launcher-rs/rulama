@@ -30,6 +30,8 @@
 //! - [`Sampler`] 独立于模型（仅构造时查询词表大小），可在多个上下文间复用
 //!   （但生成状态会累积，切换对话时请 [`Sampler::reset`]）。
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub use rulama_sys;
 
 mod error;
@@ -45,6 +47,9 @@ pub use types::{
 
 mod model;
 pub use model::Model;
+
+mod detokenizer;
+pub use detokenizer::StreamDetokenizer;
 
 mod context;
 pub use context::Context;

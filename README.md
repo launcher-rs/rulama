@@ -93,12 +93,17 @@ cargo build --release
 | Feature | llama.cpp 映射 | 作用 |
 |---|---|---|
 | `prebuilt` | — | 从 GitHub Release 自动下载匹配当前平台/后端的预编译静态库，缺失/校验失败时回落源码构建 |
-| `cuda` | `GGML_CUDA=ON` | NVIDIA CUDA 后端（与 `hip` 互斥） |
-| `hip` | `GGML_HIP=ON` | AMD ROCm/HIP 后端 |
-| `vulkan` | `GGML_VULKAN=ON` | Vulkan 后端（跨厂商 GPU） |
+| `cuda` | `GGML_CUDA=ON` | NVIDIA CUDA 后端（与 `hip` 互斥；缺 CUDA Toolkit 时警告并降级为不启用该后端） |
+| `hip` | `GGML_HIP=ON` | AMD ROCm/HIP 后端（缺 ROCm 时警告并降级） |
+| `vulkan` | `GGML_VULKAN=ON` | Vulkan 后端（跨厂商 GPU；缺 Vulkan SDK / 头文件 / glslc 时警告并降级） |
 | `metal` | `GGML_METAL=ON` | Apple Metal 后端（Apple 平台默认开启） |
 | `openmp` | `GGML_OPENMP=ON` | OpenMP 并行（`crt-static` 下强制关闭） |
 | `native` | `GGML_NATIVE=ON` | 针对本机 CPU 指令集优化（产物不可移植，默认关闭） |
+
+> 后端开关只由 Cargo feature 决定：`GGML_CUDA` / `GGML_HIP` / `GGML_VULKAN` /
+> `GGML_METAL` / `GGML_OPENMP` / `GGML_NATIVE` 这几个环境变量会被忽略并警告
+> （避免绕过 feature 导致 CMake 配置与 Rust 链接不一致）。其他 `LLAMA_*` / `CMAKE_*` /
+> `GGML_*`（如 `GGML_CUDA_ARCHITECTURES`）仍会透传给 CMake。
 
 ```powershell
 cargo build --features prebuilt          # 尝试下载预编译静态库，失败则回落源码构建

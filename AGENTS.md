@@ -60,12 +60,16 @@ C++ 异常在 shim 内捕获为错误码 + `rulama_last_error()`，绝不向 C �
 | Cargo feature | CMake 选项 |
 |---|---|
 | `prebuilt` | 启用预编译自动下载（tag 默认 `v{version}`，见预编译节） |
-| `cuda` | `GGML_CUDA=ON`（与 `hip` 互斥，build.rs 已硬校验） |
-| `hip` | `GGML_HIP=ON` |
-| `vulkan` | `GGML_VULKAN=ON` |
+| `cuda` | `GGML_CUDA=ON`（与 `hip` 互斥，build.rs 已硬校验；缺 Toolkit 时警告并降级） |
+| `hip` | `GGML_HIP=ON`（缺 ROCm 时警告并降级） |
+| `vulkan` | `GGML_VULKAN=ON`（缺 SDK / 头文件 / glslc 时警告并降级） |
 | `metal` | `GGML_METAL=ON`（Apple 默认；非 Apple 可用 `RULAMA_FORCE_METAL=1` 强制） |
 | `openmp` | `GGML_OPENMP=ON`（crt-static 下强制关闭） |
 | `native` | `GGML_NATIVE=ON`（默认 OFF，保证产物可移植） |
+
+后端开关（`GGML_CUDA` / `GGML_HIP` / `GGML_VULKAN` / `GGML_METAL` / `GGML_OPENMP` /
+`GGML_NATIVE`）只由 feature 决定：这些环境变量会被 build.rs 忽略并警告。其他
+`LLAMA_*` / `CMAKE_*` / `GGML_*` 环境变量仍透传给 CMake。
 
 ### 6. 发布 / 标签 / Release 操作需显式授权
 AI 代理**不得擅自**执行以下“对外发布”类操作，除非用户在对话中**明确命令**：

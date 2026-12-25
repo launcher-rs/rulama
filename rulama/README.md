@@ -40,9 +40,10 @@ fn main() -> Result<(), rulama::Error> {
 
 | 类型 | 说明 |
 |---|---|
-| [`Model`] | 已加载的模型：`info()` / `tokenize()` / `detokenize()` / `token_to_piece()` / `apply_chat_template()` / 词表特殊 token 查询 |
+| [`Model`] | 已加载的模型：`info()` / `tokenize()` / `detokenize()` / `token_to_piece()` / `token_to_bytes()` / `apply_chat_template()` / 词表特殊 token 查询 |
 | [`Context<'m>`] | 推理上下文（借用 `Model`）：`decode()` / `logits()` / `embed()` / `generate()` / `clear()` |
 | [`Sampler`] | 采样链：`SamplerParams`（temperature / top-k / top-p / min-p / repeat penalty / seed） |
+| [`StreamDetokenizer`] | 流式反分词：缓冲跨 token 的多字节 UTF-8 字节，只产出完整文本 |
 | [`ContextParams`] | 上下文选项：`n_ctx` / `n_batch` / `n_threads` / `flash_attn` / `embeddings` / `pooling_type` … |
 | [`ModelParams`] | 模型加载选项：`n_gpu_layers` / `load_mode`（mmap/mlock）/ `lazy_mode` … |
 
@@ -52,10 +53,13 @@ fn main() -> Result<(), rulama::Error> {
 
 1. 按 `n_batch` 分块解码 prompt；
 2. 采样下一个 token，遇到 EOG（EOS / EOT）结束；
-3. 把 token 转成文本片段交给回调（返回 `false` 可提前停止），再解码回上下文继续生成；
+3. 用 [`StreamDetokenizer`] 把 token 字节流拼成完整 UTF-8 文本后交给回调（返回 `false` 可提前停止），再解码回上下文继续生成；
 4. 最多生成 `max_tokens` 个 token。
 
-需要更细粒度控制时，可直接使用 `decode` + `Sampler::sample` + `Model::token_to_piece` 自行编写循环。
+byte-fallback 词表会把 emoji / 中文等多字节字符拆到多个 token 上，逐 token
+`token_to_piece` 会得到 `U+FFFD` 乱码；回调只会收到完整文本（跨 token 的字符
+等字节凑齐后一次性交付）。需要更细粒度控制时，请用 `decode` + `Sampler::sample`
++ [`StreamDetokenizer`] 自行编写循环，而不是直接使用 `token_to_piece`。
 
 ## 示例
 

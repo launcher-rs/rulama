@@ -4,6 +4,7 @@ use std::ptr;
 
 use rulama_sys as sys;
 
+use crate::detokenizer::StreamDetokenizer;
 use crate::error::Error;
 use crate::ffi;
 use crate::model::Model;
@@ -169,9 +170,14 @@ impl<'m> Context<'m> {
     /// 从当前 `n_past` 位置开始执行一次生成循环。
     ///
     /// 1. 分块（按 `n_batch`）解码 `prompt_tokens`；
-    /// 2. 循环采样：遇到 EOG 结束符停止；把每个 token 转成文本片段交给 `on_piece`
-    ///    （返回 `false` 可提前停止）；再把该 token 解码回去继续生成；
+    /// 2. 循环采样：遇到 EOG 结束符停止；用 [`StreamDetokenizer`] 把 token
+    ///    字节流拼成完整 UTF-8 文本后交给 `on_piece`（返回 `false` 可提前停止）；
+    ///    再把该 token 解码回去继续生成；
     /// 3. 最多生成 `max_tokens` 个 token。
+    ///
+    /// 回调只会收到完整文本：byte-fallback 词表中跨 token 的多字节字符会等
+    /// 字节凑齐后再一次性交付，不会出现 `U+FFFD` 乱码。正常结束（EOG 或达到
+    /// `max_tokens`）时会冲刷缓冲区尾部。
     ///
     /// 生成前如需全新对话，请先调用 [`clear`](Context::clear)。
     ///
@@ -197,19 +203,27 @@ impl<'m> Context<'m> {
             self.decode(chunk, 0)?;
         }
 
+        let mut detok = StreamDetokenizer::new(self.model, true);
         let mut generated = 0usize;
+        let mut stopped = false;
         while generated < max_tokens {
             let token = sampler.sample(self)?;
             if self.model.is_eog(token) {
                 break;
             }
-            let piece = self.model.token_to_piece(token, true)?;
             generated += 1;
-            let keep_going = on_piece(&piece);
-            if !keep_going {
+            let piece = detok.push(token)?;
+            if !piece.is_empty() && !on_piece(&piece) {
+                stopped = true;
                 break;
             }
             self.decode(&[token], 0)?;
+        }
+        if !stopped {
+            let tail = detok.finish();
+            if !tail.is_empty() {
+                on_piece(&tail);
+            }
         }
 
         Ok(GenerationStats {

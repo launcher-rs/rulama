@@ -379,3 +379,50 @@ pub struct GenerationStats {
     /// 实际生成的 token 数（不含因 EOG 或回调提前停止而未生成的 token）。
     pub generated_tokens: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_params_default_maps_to_sys() {
+        let sys = ModelParams::default().to_sys();
+        assert_eq!(sys.n_gpu_layers, -1);
+        assert_eq!(sys.main_gpu, 0);
+        assert_eq!(sys.load_mode, LoadMode::Auto.as_i32());
+        assert_eq!(sys.lazy_mode, LazyMode::Auto.as_i32());
+        assert_eq!(sys.use_extra_bufts, 1);
+        assert_eq!(sys.vocab_only, 0);
+    }
+
+    #[test]
+    fn model_params_cpu_disables_gpu_offload() {
+        assert_eq!(ModelParams::cpu().to_sys().n_gpu_layers, 0);
+    }
+
+    #[test]
+    fn context_params_default_maps_to_sys() {
+        let sys = ContextParams::default().to_sys();
+        // 0 表示交给 llama.cpp 默认值；flash_attn 等三态字段用 -1 表示默认。
+        assert_eq!(sys.n_ctx, 0);
+        assert_eq!(sys.flash_attn, -1);
+        assert_eq!(sys.offload_kqv, -1);
+        assert_eq!(sys.no_perf, -1);
+        assert_eq!(sys.embeddings, 0);
+    }
+
+    #[test]
+    fn sampler_params_greedy_and_creative() {
+        let greedy = SamplerParams::greedy().to_sys();
+        assert_eq!(greedy.temperature, 0.0);
+        assert_eq!(greedy.top_p, 1.0);
+        assert_eq!(greedy.repeat_penalty, 1.0);
+
+        let creative = SamplerParams::creative(0.8, 0.95, 40, 1.1).to_sys();
+        assert_eq!(creative.temperature, 0.8);
+        assert_eq!(creative.top_p, 0.95);
+        assert_eq!(creative.top_k, 40);
+        assert_eq!(creative.repeat_penalty, 1.1);
+        assert_eq!(creative.repeat_last_n, 64);
+    }
+}

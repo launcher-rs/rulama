@@ -189,12 +189,17 @@ impl Model {
         Ok(unsafe { ffi::take_tokens(out, len) })
     }
 
-    /// 单个 token -> 文本片段。
+    /// 单个 token -> 原始字节片段（不做 UTF-8 解码）。
+    ///
+    /// byte-fallback 词表会把一个多字节字符拆到多个 token 上，此时单个 token
+    /// 的字节不是合法 UTF-8。需要逐 token 拼接文本时用
+    /// [`StreamDetokenizer`](crate::StreamDetokenizer)
+    /// （或 [`Context::generate`](crate::Context::generate)），不要直接转 `String`。
     ///
     /// # Errors
     ///
     /// 底层 C ABI 调用失败时返回 [`Error`]。
-    pub fn token_to_piece(&self, token: i32, special: bool) -> Result<String, Error> {
+    pub fn token_to_bytes(&self, token: i32, special: bool) -> Result<Vec<u8>, Error> {
         let mut out: *mut std::os::raw::c_char = ptr::null_mut();
         let mut len: usize = 0;
         // SAFETY: self.ptr 有效；out / len 为栈上指针。
@@ -202,8 +207,20 @@ impl Model {
             sys::rulama_token_to_piece(self.ptr, token, 0, i32::from(special), &mut out, &mut len)
         };
         ffi::check_rc(rc)?;
-        // SAFETY: 成功路径下 out 由 C 侧分配，需用 rulama_free_string 释放。
-        unsafe { ffi::take_string(out) }
+        // SAFETY: 成功路径下 out 由 C 侧分配（长度 len），需用 rulama_free_string 释放。
+        Ok(unsafe { ffi::take_bytes(out, len) })
+    }
+
+    /// 单个 token -> 文本片段（UTF-8 宽松解码：非法字节替换为 `U+FFFD`）。
+    ///
+    /// 注意：byte-fallback 词表下跨 token 的字符会在此处变成替换字符；
+    /// 流式拼接请用 [`StreamDetokenizer`](crate::StreamDetokenizer)。
+    ///
+    /// # Errors
+    ///
+    /// 底层 C ABI 调用失败时返回 [`Error`]。
+    pub fn token_to_piece(&self, token: i32, special: bool) -> Result<String, Error> {
+        Ok(String::from_utf8_lossy(&self.token_to_bytes(token, special)?).into_owned())
     }
 
     /// token 数组 -> 文本。
