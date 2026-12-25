@@ -93,7 +93,9 @@ jobs:
   build:
     name: ${{ matrix.label }}
     needs: [prepare-release, plan]
-    if: ${{ needs.plan.outputs.build == 'true' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
+    # 注意：needs 中包含会被 skip 的 prepare-release，必须用 !failure()/!cancelled()
+    # 显式绕过默认附加的 success()，否则 workflow_dispatch 时整个 build 会被跳过。
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build == 'true' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
