@@ -730,6 +730,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=capi.h");
     println!("cargo:rerun-if-changed=capi.cpp");
+    println!("cargo:rerun-if-changed=prebuilt_download.rs");
     emit_submodule_rerun_if_changed();
     println!("cargo:rerun-if-env-changed=RULAMA_PREBUILT_DIR");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");

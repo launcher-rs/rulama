@@ -71,7 +71,7 @@ fn fetch_prebuilt(target: &str, commit: &str) -> Option<PathBuf> {
     }
     let os = platform_os(target)?;
     let backend = backend_suffix(target)?;
-    let asset = asset_name_of(&os, target, &backend, crt_suffix(target).as_deref(), commit);
+    let asset = asset_name_of(os, target, &backend, crt_suffix(target).as_deref(), commit);
     let tag = release_tag();
     let cache_root = cache_root().or_else(|| {
         println!(
@@ -181,16 +181,13 @@ fn fetch_prebuilt_registry(target: &str) -> Option<PathBuf> {
                     return None;
                 }
             };
-            let found = match select_release_asset(&listing, &os, target, &backend, crt.as_deref())
-            {
-                Some(a) => a,
-                None => {
-                    println!(
-                        "cargo:warning=Release {tag} 中无匹配资产 \
-                         （os={os} target={target} backend={backend}），回落到源码构建"
-                    );
-                    return None;
-                }
+            let Some(found) = select_release_asset(&listing, os, target, &backend, crt.as_deref())
+            else {
+                println!(
+                    "cargo:warning=Release {tag} 中无匹配资产 \
+                     （os={os} target={target} backend={backend}），回落到源码构建"
+                );
+                return None;
             };
             let url = match url_template.as_deref() {
                 Some(t) => t.replace("{tag}", &tag).replace("{asset}", &found.name),
@@ -497,12 +494,20 @@ fn identity_matches(root: &Path, target: &str) -> bool {
     msvc_identity_ok(&json, target, local_msvc_ver())
 }
 
-/// 归档 `metadata.llama_commit` 须等于本地 submodule commit（fail-closed）。
+/// 归档 `metadata.llama_commit` 的前 12 位须等于本地 submodule commit（fail-closed）。
+///
+/// metadata.json 可能记录完整 40 位 SHA（CI 写 `git rev-parse HEAD`），也可能记录
+/// 资产名里使用的 12 位短 SHA；两种形式统一按前 12 位比较。
 fn metadata_commit_ok(json: &Value, local_commit: &str) -> bool {
-    matches!(
-        json.get("llama_commit").and_then(|v| v.as_str()),
-        Some(recorded) if recorded == local_commit
-    )
+    let Some(recorded) = json.get("llama_commit").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    short_commit(recorded).eq_ignore_ascii_case(short_commit(local_commit))
+}
+
+/// 取 commit SHA 的前 12 位（不足 12 位则原样返回）。
+fn short_commit(s: &str) -> &str {
+    s.get(..12).unwrap_or(s)
 }
 
 /// registry 场景的身份校验：无本地 submodule 可比对，改以“版本锚定”判定。
@@ -559,19 +564,17 @@ fn msvc_identity_ok(json: &Value, target: &str, local_msvc: Option<i64>) -> bool
     if !target.contains("windows") {
         return true;
     }
-    if let Some(recorded_msvc) = json.get("msvc_ver").and_then(|v| v.as_i64()) {
-        if recorded_msvc > 0 {
-            if let Some(local) = local_msvc {
-                if local < recorded_msvc {
-                    println!(
-                        "cargo:warning=预编译归档由 MSVC {} 构建，本地为 MSVC {}（偏低），\
-                         可能导致链接失败，回落到源码构建",
-                        recorded_msvc, local
-                    );
-                    return false;
-                }
-            }
-        }
+    if let Some(recorded_msvc) = json.get("msvc_ver").and_then(Value::as_i64)
+        && recorded_msvc > 0
+        && let Some(local) = local_msvc
+        && local < recorded_msvc
+    {
+        println!(
+            "cargo:warning=预编译归档由 MSVC {} 构建，本地为 MSVC {}（偏低），\
+             可能导致链接失败，回落到源码构建",
+            recorded_msvc, local
+        );
+        return false;
     }
     true
 }
@@ -777,12 +780,11 @@ fn is_non_retryable(err: &str) -> bool {
     if err.contains("[non-retryable]") {
         return true;
     }
-    if let Some(pos) = err.rfind("status code ") {
-        if let Some(code) = err[pos + "status code ".len()..].split_whitespace().next() {
-            if let Ok(n) = code.parse::<u16>() {
-                return (400..500).contains(&n) && n != 429;
-            }
-        }
+    if let Some(pos) = err.rfind("status code ")
+        && let Some(code) = err[pos + "status code ".len()..].split_whitespace().next()
+        && let Ok(n) = code.parse::<u16>()
+    {
+        return (400..500).contains(&n) && n != 429;
     }
     false
 }
